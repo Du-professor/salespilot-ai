@@ -1,3 +1,4 @@
+import inspect
 from collections.abc import Callable
 from typing import Literal, TypedDict
 
@@ -11,6 +12,7 @@ from .candidates import build_draft, evaluate_candidates
 from .dialogue import (
     DIALOGUE_SYSTEM_PROMPT,
     classify_intent,
+    compose_query_with_attachments,
     dialogue_user_prompt,
     is_assistant_capability_question,
     render_scenario_probe,
@@ -95,11 +97,26 @@ def _scope(context: RagContext) -> tuple[str, str]:
 
 
 def _build_query_text(context: RagContext) -> str:
+    base_text = compose_query_with_attachments(context.text, context.attachments)
     if not context.previous_turns:
-        return context.text
+        return base_text
     # Include up to the 3 most recent prior user turns so multi-turn hard constraints stay in recall.
     recent_texts = [turn.text for turn in context.previous_turns[-3:] if turn.text.strip()]
-    return " ".join([context.text, *recent_texts])
+    return " ".join([base_text, *recent_texts])
+
+
+def _accepts_two_args(resolver) -> bool:
+    if resolver is None:
+        return False
+    try:
+        params = inspect.signature(resolver).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = sum(
+        1 for param in params
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return positional >= 2 or any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params)
 
 
 class RecommendationGraph:
@@ -110,7 +127,7 @@ class RecommendationGraph:
         embedder: Embeddings,
         chat: ChatModel | None,
         top_k: int,
-        chat_resolver: Callable[[str], ChatModel | None] | None = None,
+        chat_resolver: Callable[..., ChatModel | None] | None = None,
         embedder_for: Callable[[RagContext], Embeddings] | None = None,
         retrieval_strategy: RetrievalStrategy = "hybrid",
         reranker: Reranker | None = None,
@@ -120,6 +137,7 @@ class RecommendationGraph:
         self.embedder = embedder
         self.chat = chat
         self.chat_resolver = chat_resolver
+        self._chat_resolver_scoped = _accepts_two_args(chat_resolver)
         self.embedder_for = embedder_for
         self.top_k = top_k
         self.retrieval_strategy = retrieval_strategy
@@ -127,8 +145,10 @@ class RecommendationGraph:
         self.reranker_resolver = reranker_resolver
         self.graph = self._build()
 
-    def _chat_for(self, org_id: str) -> ChatModel | None:
+    def _chat_for(self, org_id: str, config_id: str | None = None) -> ChatModel | None:
         if self.chat_resolver is not None:
+            if self._chat_resolver_scoped:
+                return self.chat_resolver(org_id, config_id)
             return self.chat_resolver(org_id)
         return self.chat
 
@@ -431,12 +451,13 @@ class RecommendationGraph:
     def _build(self):
         def route(state: RagState) -> dict:
             context = RagContext.model_validate(state["context"])
-            requirements = extract_requirements(context.text, context.previous_turns)
-            intent = classify_intent(context.text, requirements, context.previous_turns)
-            chat = self._chat_for(context.org_id)
+            effective_text = compose_query_with_attachments(context.text, context.attachments)
+            requirements = extract_requirements(effective_text, context.previous_turns)
+            intent = classify_intent(effective_text, requirements, context.previous_turns)
+            chat = self._chat_for(context.org_id, context.text_model_config_id)
 
             if intent == "spec_query":
-                model = resolve_target_model(context.text, context.previous_turns)
+                model = resolve_target_model(effective_text, context.previous_turns)
                 if model is None:
                     draft = StructuredDraft(
                         status="needs_input",
@@ -457,7 +478,7 @@ class RecommendationGraph:
                     knowledge_base_id=knowledge_base_id,
                     index_version=index_version,
                 )
-                recommendation = lookup_spec(context, chunks, model, context.text)
+                recommendation = lookup_spec(context, chunks, model, effective_text)
                 return {"recommendation": recommendation.model_dump(mode="json"), "path": "spec"}
 
             if intent == "scenario_probe":
@@ -479,21 +500,27 @@ class RecommendationGraph:
                     if recommendation is not None:
                         return {"recommendation": recommendation.model_dump(mode="json"), "path": "spec"}
                 status, answer = render_scenario_probe(
-                    "", context.text, fallback_in_catalog=fallback_in_catalog,
+                    "", effective_text, fallback_in_catalog=fallback_in_catalog,
                 )
                 draft = StructuredDraft(status=status, answer=answer)
                 return {"draft": draft.model_dump(mode="json"), "path": "dialogue"}
 
-            dialogue_intents = {"capability", "clarification", "domain_out", "general_qa", "greeting"}
+            dialogue_intents = {"capability", "clarification", "domain_out", "general_qa", "greeting", "tech_support"}
             dialogue_with_model = chat is not None and intent in dialogue_intents
-            if dialogue_with_model or intent in {"greeting", "general_qa"} or (
-                intent == "capability" and is_assistant_capability_question(context.text)
+            if dialogue_with_model or intent in {"greeting", "general_qa", "tech_support"} or (
+                intent == "capability" and is_assistant_capability_question(effective_text)
             ):
                 model_text = ""
                 if chat is not None:
-                    prompt = dialogue_user_prompt(intent, context.text, requirements, context.previous_turns)
+                    prompt = dialogue_user_prompt(
+                        intent,
+                        context.text,
+                        requirements,
+                        context.previous_turns,
+                        attachments=context.attachments,
+                    )
                     model_text = chat.compose(system=DIALOGUE_SYSTEM_PROMPT, user=prompt)
-                answer = safe_dialogue_answer(intent, model_text, context.text, requirements)
+                answer = safe_dialogue_answer(intent, model_text, effective_text, requirements)
                 draft = StructuredDraft(status="needs_input", answer=answer)
                 return {"draft": draft.model_dump(mode="json"), "path": "dialogue"}
 
@@ -507,7 +534,8 @@ class RecommendationGraph:
                     answer="当前没有可检索的已发布资料，无法给出推荐。",
                 )
                 return {"draft": draft.model_dump(mode="json")}
-            requirements = extract_requirements(context.text, context.previous_turns)
+            effective_text = compose_query_with_attachments(context.text, context.attachments)
+            requirements = extract_requirements(effective_text, context.previous_turns)
             if requirements.missing:
                 draft = StructuredDraft(
                     status="needs_input",
@@ -536,7 +564,7 @@ class RecommendationGraph:
             requirements = RequirementSet.model_validate(state["requirements"])
             scored = [ScoredChunk.model_validate(item) for item in state["chunks"]]
             if requirements.category == "unknown":
-                chat = self._chat_for(context.org_id)
+                chat = self._chat_for(context.org_id, context.text_model_config_id)
                 if chat is not None and scored:
                     fallback_in_catalog = any(
                         (item.bm25_score or 0.0) >= 0.35 or (item.vector_score or 0.0) >= 0.56
@@ -565,12 +593,13 @@ class RecommendationGraph:
             if draft.status != "recommended":
                 return {"draft": draft.model_dump(mode="json")}
             context = RagContext.model_validate(state["context"])
-            chat = self._chat_for(context.org_id)
+            chat = self._chat_for(context.org_id, context.text_model_config_id)
             compose = getattr(chat, "compose_draft", None)
             if compose is None:
                 return {"draft": draft.model_dump(mode="json")}
             evidence = [claim.model_dump(mode="json") for claim in draft.claims]
-            payload = compose(system=SYSTEM_PROMPT, user=context.text, evidence=evidence)
+            effective_text = compose_query_with_attachments(context.text, context.attachments)
+            payload = compose(system=SYSTEM_PROMPT, user=effective_text, evidence=evidence)
             return {
                 "draft": draft.model_dump(mode="json"),
                 "model_claims": [claim.model_dump(mode="json") for claim in payload.claims],

@@ -6,6 +6,7 @@ import {
   type RebuildTask, type RetrievalTelemetrySummary,
 } from "../api/ragWorkspace";
 import { ApiError } from "../api/salespilot";
+import { generateUuid } from "../api/uuid";
 
 const props = defineProps<{ knowledgeBase: KnowledgeBase; availability: IndexAvailability; accountScope?: string }>();
 const emit = defineEmits<{ updated: [index: IndexAvailability]; expired: [] }>();
@@ -138,7 +139,7 @@ async function initialize() {
 function rebuild() {
   if (running.value || busy.value || !selectedModel.value) return;
   notice.value = "";
-  const taskId = crypto.randomUUID();
+  const taskId = generateUuid();
   remember(taskId);
   void run(async () => track(await ragWorkspace.startRebuild(id, selectedModel.value, taskId)));
 }

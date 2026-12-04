@@ -12,10 +12,11 @@ const offset = ref(0);
 const busy = ref(false);
 const error = ref("");
 const previewUrl = ref("");
+const previewImageUrl = ref("");
 const previewText = ref<string | null>(null);
 const previewTruncated = ref(false);
 const pageSize = 20;
-const previews = computed(() => /\.(pdf|txt|md)$/i.test(current.value.filename));
+const previews = computed(() => /\.(pdf|txt|md|markdown|csv|tsv|json|html?|png|jpe?g|webp)$/i.test(current.value.filename));
 const hasFile = computed(() => current.value.status === "draft" || current.value.status === "published");
 const status = { draft: "待发布", published: "已发布", withdrawn: "已撤回", deleting: "待完成删除" };
 let mounted = true;
@@ -30,7 +31,9 @@ async function run(action: () => Promise<void>) {
 
 function clearPreview() {
   if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  if (previewImageUrl.value) URL.revokeObjectURL(previewImageUrl.value);
   previewUrl.value = "";
+  previewImageUrl.value = "";
   previewText.value = null;
   previewTruncated.value = false;
 }
@@ -60,9 +63,16 @@ function preview() {
     if (!mounted) return;
     if (/\.pdf$/i.test(current.value.filename)) {
       previewUrl.value = URL.createObjectURL(blob);
+    } else if (/\.(png|jpe?g|webp)$/i.test(current.value.filename)) {
+      previewImageUrl.value = URL.createObjectURL(blob);
     } else {
       const limit = 96 * 1024;
-      previewText.value = await blob.slice(0, limit).text();
+      const bytes = new Uint8Array(await blob.slice(0, limit).arrayBuffer());
+      try {
+        previewText.value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        previewText.value = new TextDecoder("gb18030").decode(bytes);
+      }
       previewTruncated.value = blob.size > limit;
     }
   });
@@ -101,6 +111,7 @@ onBeforeUnmount(() => { mounted = false; clearPreview(); });
     </div>
     <p v-if="error" class="b1-error" role="alert">{{ error }}</p>
     <iframe v-if="previewUrl" class="library-pdf" :src="previewUrl" sandbox="allow-same-origin" title="PDF 原件预览"></iframe>
+    <img v-if="previewImageUrl" class="library-image-preview" :src="previewImageUrl" :alt="current.filename" />
     <template v-if="previewText !== null">
       <p v-if="previewTruncated" class="muted">此处显示原件前 96 KB，可下载完整文件。</p>
       <pre class="library-chunk-text">{{ previewText }}</pre>

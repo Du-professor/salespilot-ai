@@ -5,26 +5,33 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
     restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: "2.0"
-          memory: 6G
+          cpus: "${BACKEND_CPU_LIMIT:-1.5}"
+          memory: ${BACKEND_MEMORY_LIMIT:-1536M}
     environment:
       SALESPILOT_PROFILE: demo
       SALESPILOT_RAG_MODE: ${SALESPILOT_RAG_MODE:-demo}
+      SALESPILOT_LIGHTWEIGHT_DOC_PARSER: ${SALESPILOT_LIGHTWEIGHT_DOC_PARSER:-true}
       SALESPILOT_RAG_STORE_BACKEND: sqlite
-      SALESPILOT_DB_PATH: /srv/salespilot/.salespilot/workspace.sqlite3
-      SALESPILOT_RAG_INDEX_PATH: /srv/salespilot/.salespilot/workspace-rag.sqlite3
+      SALESPILOT_DB_PATH: ${SALESPILOT_DB_PATH:-/srv/salespilot/.salespilot/workspace.sqlite3}
+      SALESPILOT_RAG_INDEX_PATH: ${SALESPILOT_RAG_INDEX_PATH:-/srv/salespilot/.salespilot/workspace-rag.sqlite3}
       SALESPILOT_OBJECT_STORE_BACKEND: local
-      SALESPILOT_OBJECT_STORE_DIR: /srv/salespilot/.salespilot/objects
+      SALESPILOT_OBJECT_STORE_DIR: ${SALESPILOT_OBJECT_STORE_DIR:-/srv/salespilot/.salespilot/objects}
       SALESPILOT_DEMO_PASSWORD_A: ${SALESPILOT_DEMO_PASSWORD_A:?set SALESPILOT_DEMO_PASSWORD_A in .env}
       SALESPILOT_DEMO_PASSWORD_B: ${SALESPILOT_DEMO_PASSWORD_B:?set SALESPILOT_DEMO_PASSWORD_B in .env}
       SALESPILOT_MODEL_CONFIG_KEY: ${SALESPILOT_MODEL_CONFIG_KEY:?set SALESPILOT_MODEL_CONFIG_KEY in .env}
       SALESPILOT_MODEL_ALLOWED_BASE_URLS: ${SALESPILOT_MODEL_ALLOWED_BASE_URLS:-}
+      SALESPILOT_STT_BASE_URL: ${SALESPILOT_STT_BASE_URL:-}
+      SALESPILOT_STT_API_KEY: ${SALESPILOT_STT_API_KEY:-}
+      SALESPILOT_STT_MODEL: ${SALESPILOT_STT_MODEL:-whisper-1}
       SALESPILOT_WEB_ORIGINS: ${SALESPILOT_WEB_ORIGINS:-http://127.0.0.1:4173,http://localhost:4173}
       SALESPILOT_SECURE_COOKIE: ${SALESPILOT_SECURE_COOKIE:-false}
+      SALESPILOT_TRUST_PROXY_HEADERS: ${SALESPILOT_TRUST_PROXY_HEADERS:-true}
     volumes:
       - salespilot_data:/srv/salespilot/.salespilot
 
@@ -32,12 +39,19 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.web
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
     depends_on:
       backend:
         condition: service_healthy
     ports:
-      - "${WEB_BIND_HOST:-0.0.0.0}:${WEB_PORT:-4173}:80"
+      - "${WEB_BIND_HOST:-127.0.0.1}:${WEB_PORT:-4173}:80"
 
 volumes:
   salespilot_data:

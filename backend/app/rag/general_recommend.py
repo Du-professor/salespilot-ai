@@ -10,7 +10,7 @@ from app.contracts.rag_workspace import (
 )
 
 from .chat import ChatModel, re_fence
-from .dialogue import DIALOGUE_SYSTEM_PROMPT, render_scenario_probe
+from .dialogue import DIALOGUE_SYSTEM_PROMPT, format_attachment_context, render_scenario_probe
 from .models import Chunk, ScoredChunk
 from .specs import MODEL_PATTERN
 
@@ -70,6 +70,8 @@ def _prompt_for_general_recommend(context: RagContext, hits: list[ScoredChunk]) 
         f"当前客户需求：{context.text}",
         "当前知识库已发布资料标题：" + ("；".join(titles[:20]) if titles else "（空）"),
     ]
+    if attachment_block := format_attachment_context(context.attachments):
+        lines.append(attachment_block)
     if context.previous_turns:
         lines.append("近期对话上下文：")
         for turn in context.previous_turns[-2:]:

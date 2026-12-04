@@ -8,35 +8,31 @@ import { workspaceError } from "../api/ragWorkspace";
 
 const emit = defineEmits<{ expired: [] }>();
 const capabilityTabs: Array<{
-  id: ModelCapability; label: string; intro: string; fallback: string; modelPlaceholder: string;
+  id: ModelCapability; label: string; note: string; intro: string; fallback: string; modelPlaceholder: string;
 }> = [
   {
-    id: "chat",
-    label: "对话模型（选型）",
-    intro: "为智能产品选型连接对话模型。测试通过后，选择一套配置启用。",
-    fallback: "本地演示",
-    modelPlaceholder: "例如 deepseek-chat / gpt-4o-mini",
-  },
-  {
     id: "embedding",
-    label: "向量模型（Embedding）",
-    intro: "2核 8G 节点推荐配置远程/私有 Embedding API。测试通过并探测维度后，可在新建或重建知识库时直接选用。",
-    fallback: "本地轻量模型 / 工作区默认",
+    label: "索引模型（vectorModel）",
+    note: "向量模型（Embedding）",
+    intro: "用于知识库文档切块向量化与语义检索（对应建库弹窗「索引模型」）。测试通过并探测维度后，可在新建或重建知识库时直接选用。",
+    fallback: "本地轻量模型（bge-small-zh-v1.5）",
     modelPlaceholder: "例如 text-embedding-3-small / bge-m3",
   },
   {
-    id: "rerank",
-    label: "重排模型（Rerank）",
-    intro: "启用后自动对混合检索（向量 + BM25）候选执行远程重排，提升精准排序且不占用本机显存。",
-    fallback: "未启用远程重排（使用 RRF 融合）",
-    modelPlaceholder: "例如 BAAI/bge-reranker-v2-m3",
+    id: "chat",
+    label: "文本理解模型（agentModel）",
+    note: "对话模型",
+    intro: "用于知识库文档理解、需求追问与产品选型推理（对应建库弹窗「文本理解模型」）。测试通过后可启用为全局默认或按知识库单独绑定。",
+    fallback: "本地演示",
+    modelPlaceholder: "例如 deepseek-flash / deepseek-chat / gpt-4o-mini",
   },
   {
     id: "parser",
-    label: "文档解析（OCR/PDF）",
-    intro: "面向扫描件 PDF 与复杂跨页多栏表格。启用后优先交由外部 OCR/解析网关（如 MinerU/Doc2X）解析，保护本机内存。",
-    fallback: "本地 Docling 解析",
-    modelPlaceholder: "例如 mineru-ocr / doc2x-pdf",
+    label: "图片理解模型（vlmModel）",
+    note: "文档解析 / 图片理解",
+    intro: "用于产品图片手册（PNG/JPG/WEBP）及扫描图文资料识别解析（对应建库弹窗「图片理解模型」）。支持直接接入 DeepSeek、OpenAI、智谱 GLM 等多模态对话 API，或自定义 OCR 解析网关。",
+    fallback: "未配置（仅解析纯文本与常规文档）",
+    modelPlaceholder: "例如 deepseek-flash / gpt-4o / glm-4v-flash",
   },
 ];
 
@@ -93,7 +89,7 @@ function switchTab(next: ModelCapability) {
 
 function begin(item?: ModelConfig) {
   editing.value = item ?? null;
-  const preferred = activeTab.value === "chat" ? "deepseek" : "custom";
+  const preferred = activeTab.value === "embedding" ? "custom" : "deepseek";
   const firstProvider = providers.value.find(entry => entry.provider === preferred)
     ?? providers.value.find(entry => entry.provider === "openai")
     ?? providers.value[0];
@@ -169,13 +165,16 @@ onMounted(async () => {
 
 <template>
   <nav class="library-view-nav" aria-label="模型能力分类">
-    <button v-for="tab in capabilityTabs" :key="tab.id" class="text-button" type="button" :disabled="!!busy"
-      :aria-current="activeTab === tab.id ? 'page' : undefined" @click="switchTab(tab.id)">{{ tab.label }}</button>
+    <button v-for="tab in capabilityTabs" :key="tab.id" class="text-button model-capability-tab" type="button" :disabled="!!busy"
+      :aria-current="activeTab === tab.id ? 'page' : undefined" @click="switchTab(tab.id)">
+      <span class="model-tab-title">{{ tab.label }}</span>
+      <span class="model-tab-note">{{ tab.note }}</span>
+    </button>
   </nav>
   <p class="intro">{{ currentMeta.intro }}</p>
   <div class="b2-panel model-current">
     <div>
-      <span class="muted">当前启用（{{ currentMeta.label }}）</span>
+      <span class="muted">当前启用（{{ currentMeta.label }} · {{ currentMeta.note }}）</span>
       <h2>{{ active?.name ?? currentMeta.fallback }}</h2>
       <p v-if="active" class="intro">{{ active.model_id }}<template v-if="active.dimensions"> · {{ active.dimensions }} 维</template></p>
     </div>

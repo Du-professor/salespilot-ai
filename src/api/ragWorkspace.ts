@@ -36,12 +36,23 @@ export interface KnowledgeBaseInput {
   description: string;
   embedding_model_id: string;
   access_policy?: "org_published" | "restricted";
+  text_model_config_id?: string | null;
+  vision_model_config_id?: string | null;
 }
 
 export interface KnowledgeBase extends KnowledgeBaseInput {
   knowledge_base_id: string;
   index_state: "legacy" | "awaiting_adapter" | "building" | "available" | "failed";
   active_index_version?: string | null;
+  text_model_name?: string | null;
+  vision_model_name?: string | null;
+}
+
+export interface KnowledgeBaseUpdateInput {
+  name: string;
+  description?: string;
+  text_model_config_id?: string | null;
+  vision_model_config_id?: string | null;
 }
 
 export interface KnowledgeBaseGrant {
@@ -91,6 +102,20 @@ export interface EmbeddingModelOption {
   model_id: string;
   name: string;
   selectable: boolean;
+}
+
+export interface SelectableModelConfig {
+  config_id: string;
+  name: string;
+  model_id: string;
+  provider: string;
+  active: boolean;
+}
+
+export interface KnowledgeBaseModelCatalog {
+  embedding_models: EmbeddingModelOption[];
+  text_models: SelectableModelConfig[];
+  vision_models: SelectableModelConfig[];
 }
 
 export interface IndexAvailability {
@@ -171,11 +196,28 @@ interface Citation extends ManualAttachment {
   excerpt: string;
 }
 
+export interface ChatAttachmentSummary {
+  attachment_id: string;
+  filename: string;
+  content_type: string;
+  kind: "image" | "document";
+  size_bytes: number;
+  status: "ready" | "failed";
+  preview_excerpt: string;
+  error_message: string | null;
+}
+
+export interface SpeechTranscription {
+  text: string;
+  provider: string;
+}
+
 export interface TurnInput {
   conversation_id: string;
   client_request_id: string;
   text: string;
   knowledge_base_id?: string;
+  attachment_ids?: string[];
 }
 
 export interface RecommendationTurn {
@@ -187,6 +229,7 @@ export interface RecommendationTurn {
   models: string[];
   citations: Citation[];
   manuals: ManualAttachment[];
+  attachments?: ChatAttachmentSummary[];
   has_report: boolean;
 }
 
@@ -210,6 +253,7 @@ export type ConversationUpdate = Partial<Pick<ConversationSummary, "title" | "pi
 export interface ConversationTurn {
   turn_id: string;
   text: string;
+  attachments?: ChatAttachmentSummary[];
   reply: RecommendationTurn | null;
 }
 
@@ -253,10 +297,20 @@ export const ragWorkspace = {
   async embeddingModels(): Promise<EmbeddingModelOption[]> {
     return (await request("/library/embedding-models")).json();
   },
+  async knowledgeBaseModels(): Promise<KnowledgeBaseModelCatalog> {
+    try {
+      return (await request("/library/knowledge-base-models")).json();
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 404) {
+        return { embedding_models: await this.embeddingModels(), text_models: [], vision_models: [] };
+      }
+      throw failure;
+    }
+  },
   async createKnowledgeBase(body: KnowledgeBaseInput): Promise<KnowledgeBase> {
     return (await request("/library/knowledge-bases", post(body))).json();
   },
-  async updateKnowledgeBase(id: string, body: { name: string; description?: string }): Promise<KnowledgeBase> {
+  async updateKnowledgeBase(id: string, body: KnowledgeBaseUpdateInput): Promise<KnowledgeBase> {
     return (await request(knowledgeBasePath(id), jsonRequest(body, "PATCH"))).json();
   },
   async indexAvailability(id: string): Promise<IndexAvailability> {
@@ -387,6 +441,38 @@ export const ragWorkspace = {
     }))).json();
   },
   downloadManual: (doc: ManualAttachment) => download(documentPath(doc) + "/file", doc.filename),
+  async uploadChatAttachment(
+    file: File,
+    conversationId: string,
+    knowledgeBaseId: string,
+  ): Promise<ChatAttachmentSummary> {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("conversation_id", conversationId);
+    form.append("knowledge_base_id", knowledgeBaseId);
+    return (await request("/recommendations/attachments", {
+      method: "POST",
+      body: form,
+    })).json();
+  },
+  async deleteChatAttachment(attachmentId: string): Promise<void> {
+    await request("/recommendations/attachments/" + encodeURIComponent(attachmentId), {
+      method: "DELETE",
+    });
+  },
+  chatAttachmentContentUrl(attachmentId: string): string {
+    return "/api/v1/recommendations/attachments/" + encodeURIComponent(attachmentId) + "/content";
+  },
+  downloadChatAttachment: (att: Pick<ChatAttachmentSummary, "attachment_id" | "filename">) =>
+    download("/recommendations/attachments/" + encodeURIComponent(att.attachment_id) + "/content", att.filename),
+  async transcribeSpeech(blob: Blob, filename = "voice.webm"): Promise<SpeechTranscription> {
+    const form = new FormData();
+    form.append("file", blob, filename);
+    return (await request("/recommendations/transcribe", {
+      method: "POST",
+      body: form,
+    })).json();
+  },
   async sendTurn(body: TurnInput, signal?: AbortSignal): Promise<RecommendationTurn> {
     return (await request("/recommendations/turns", { ...post(body), signal })).json();
   },

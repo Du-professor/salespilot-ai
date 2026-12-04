@@ -1,3 +1,4 @@
+import base64
 import json
 import time
 from typing import Protocol
@@ -120,6 +121,41 @@ class OpenAICompatibleChat:
             return ModelDraftPayload.model_validate(payload)
         except (ValueError, TypeError):
             raise ChatServiceError("invalid_model_output", "模型服务未返回可解析的结构化声明。") from None
+
+    def understand_image(
+        self,
+        filename: str,
+        payload: bytes,
+        mime_type: str,
+        *,
+        system: str | None = None,
+        prompt: str | None = None,
+    ) -> str:
+        """Extract structured Markdown specifications or scene details from an image using VLM."""
+        encoded = base64.b64encode(payload).decode("ascii")
+        system_prompt = system or (
+            "你是工业及企业产品图片手册解析助手。请完整、准确地识别图片中的全部产品型号、标题、规格参数表、"
+            "接口清单、供电与环境参数、适用场景说明及注意事项。"
+            "请以清晰的 Markdown 结构（使用 `#` / `##` 标题、列表或 Markdown 表格）输出原文信息，"
+            "严禁编造或改写图片中未出现的型号、数字或规格。"
+        )
+        user_prompt = prompt or f"请解析产品资料图片《{filename}》中的全部产品型号与规格参数："
+        content = self._request({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}},
+                    ],
+                },
+            ],
+        })
+        if content.startswith("```"):
+            content = re_fence(content)
+        return content.strip()
 
 
 def re_fence(content: str) -> str:

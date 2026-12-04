@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS library_knowledge_bases (
     active_index_version TEXT,
     index_state TEXT NOT NULL DEFAULT 'awaiting_adapter',
     access_policy TEXT NOT NULL DEFAULT 'org_published' CHECK (access_policy IN ('org_published', 'restricted')),
+    text_model_config_id TEXT,
+    vision_model_config_id TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (org_id, knowledge_base_id),
     UNIQUE (org_id, name_key)
@@ -157,6 +159,29 @@ CREATE TABLE IF NOT EXISTS rag_recommendation_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_rag_conversation ON rag_recommendation_turns (org_id, user_id, conversation_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_rag_history ON rag_recommendation_turns (org_id, user_id, archived, sequence);
+CREATE TABLE IF NOT EXISTS rag_chat_attachments (
+    attachment_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT,
+    filename TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('image', 'document')),
+    size_bytes INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    storage_uri TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ready', 'failed')),
+    extracted_text TEXT NOT NULL DEFAULT '',
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    FOREIGN KEY (org_id, user_id) REFERENCES accounts (org_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rag_chat_attachments_scope
+    ON rag_chat_attachments (org_id, user_id, conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_rag_chat_attachments_turn
+    ON rag_chat_attachments (org_id, user_id, turn_id);
 CREATE TABLE IF NOT EXISTS rag_conversation_settings (
     org_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -186,6 +211,113 @@ CREATE TABLE IF NOT EXISTS model_configs (
 CREATE INDEX IF NOT EXISTS idx_model_configs_org ON model_configs (org_id, capability, name);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_model_configs_active_capability
     ON model_configs (org_id, capability) WHERE active=1;
+CREATE TABLE IF NOT EXISTS login_attempts (
+    scope TEXT NOT NULL CHECK (scope IN ('ip', 'account')),
+    subject_key TEXT NOT NULL,
+    portal TEXT NOT NULL DEFAULT 'any',
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    first_failed_at INTEGER NOT NULL,
+    last_failed_at INTEGER NOT NULL,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (scope, subject_key, portal)
+);
+CREATE INDEX IF NOT EXISTS idx_login_attempts_last_failed
+    ON login_attempts (last_failed_at);
+CREATE TABLE IF NOT EXISTS login_captchas (
+    captcha_id TEXT PRIMARY KEY,
+    answer_hash TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    portal TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0 CHECK (used IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_login_captchas_expires
+    ON login_captchas (expires_at);
+CREATE TABLE IF NOT EXISTS training_courses (
+    course_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    knowledge_base_id TEXT NOT NULL DEFAULT 'default',
+    document_keys_json TEXT NOT NULL DEFAULT '[]',
+    study_guide_json TEXT,
+    required INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'published')),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_training_courses_org
+    ON training_courses (org_id, status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS training_course_progress (
+    org_id TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    last_viewed_at TEXT NOT NULL,
+    completed_at TEXT,
+    PRIMARY KEY (org_id, course_id, user_id),
+    FOREIGN KEY (course_id) REFERENCES training_courses (course_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS training_quizzes (
+    quiz_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    pass_score INTEGER NOT NULL DEFAULT 80 CHECK (pass_score BETWEEN 1 AND 100),
+    questions_json TEXT NOT NULL,
+    published INTEGER NOT NULL DEFAULT 1 CHECK (published IN (0, 1)),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (course_id) REFERENCES training_courses (course_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_training_quizzes_course
+    ON training_quizzes (org_id, course_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS training_quiz_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    quiz_id TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    answers_json TEXT NOT NULL,
+    score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    details_json TEXT NOT NULL,
+    submitted_at TEXT NOT NULL,
+    FOREIGN KEY (quiz_id) REFERENCES training_quizzes (quiz_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_training_quiz_attempts_user
+    ON training_quiz_attempts (org_id, user_id, submitted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_training_quiz_attempts_quiz_user
+    ON training_quiz_attempts (org_id, quiz_id, user_id);
+CREATE TABLE IF NOT EXISTS training_spar_sessions (
+    session_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    knowledge_base_id TEXT NOT NULL DEFAULT 'default',
+    course_id TEXT,
+    scenario_type TEXT NOT NULL CHECK (scenario_type IN ('vague_discovery', 'tech_objection', 'custom_persona')),
+    customer_persona TEXT NOT NULL,
+    opening_message TEXT NOT NULL,
+    max_turns INTEGER NOT NULL DEFAULT 5 CHECK (max_turns BETWEEN 2 AND 10),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'evaluated')),
+    evaluation_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_training_spar_user
+    ON training_spar_sessions (org_id, user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS training_spar_turns (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('customer', 'sales')),
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES training_spar_sessions (session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_training_spar_turns_session
+    ON training_spar_turns (session_id, sequence);
 """
 
 
@@ -229,6 +361,8 @@ class Database:
                 ("active_index_version", "TEXT"),
                 ("index_state", "TEXT NOT NULL DEFAULT 'awaiting_adapter'"),
                 ("access_policy", "TEXT NOT NULL DEFAULT 'org_published'"),
+                ("text_model_config_id", "TEXT"),
+                ("vision_model_config_id", "TEXT"),
             ):
                 if name not in base_columns:
                     connection.execute(f"ALTER TABLE library_knowledge_bases ADD COLUMN {name} {ddl}")

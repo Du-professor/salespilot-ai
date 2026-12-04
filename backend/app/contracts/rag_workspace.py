@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal, Protocol, runtime_checkable
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, model_serializer, model_validator
 
 from app.contracts.common import ContractModel, Identifier, PositiveInt, Text
 
@@ -30,6 +30,7 @@ class LibraryDocument(DocumentVersionKey):
     embedding_model_revision: str | None = None
     dimensions: PositiveInt | None = None
     digest: str | None = None
+    vision_model_config_id: Identifier | None = None
 
 
 class EmbeddingModelDescriptor(ContractModel):
@@ -161,11 +162,43 @@ class IndexGcResult(ContractModel):
     purged_chunks: int = 0
 
 
+class ChatAttachmentSummary(ContractModel):
+    attachment_id: Identifier
+    filename: str
+    media_type: str
+    kind: Literal["image", "document"]
+    size_bytes: PositiveInt
+    status: Literal["ready", "failed"]
+    preview_excerpt: str = ""
+    error_message: str | None = None
+    created_at: datetime
+
+
+class ChatAttachmentContext(ContractModel):
+    attachment_id: Identifier
+    filename: str
+    kind: Literal["image", "document"]
+    extracted_text: str
+
+
+class SpeechTranscription(ContractModel):
+    text: str
+    provider: str = "stt"
+
+
 class RecommendationInput(ContractModel):
     conversation_id: Identifier
     client_request_id: Identifier
-    text: Annotated[Text, Field(max_length=4000)]
+    text: Annotated[str, Field(max_length=4000)] = ""
     knowledge_base_id: Identifier = "default"
+    attachment_ids: tuple[Identifier, ...] = Field(default=(), max_length=5)
+
+    @model_validator(mode="after")
+    def require_text_or_attachments(self):
+        cleaned = self.text.strip()
+        if not cleaned and not self.attachment_ids:
+            raise ValueError("请填写选型需求或上传至少一个附件。")
+        return self.model_copy(update={"text": cleaned})
 
 
 class Citation(DocumentVersionKey):
@@ -216,6 +249,8 @@ class RagContext(ContractModel):
     index_version: Identifier | None = None
     embedding_model_id: Identifier | None = None
     embedding_model_revision: str | None = None
+    text_model_config_id: Identifier | None = None
+    attachments: tuple[ChatAttachmentContext, ...] = ()
 
 
 class ManualAttachment(DocumentVersionKey):
@@ -236,6 +271,7 @@ class RecommendationTurn(ContractModel):
     citations: tuple[LocatedCitation, ...]
     manuals: tuple[ManualAttachment, ...]
     has_report: bool
+    attachments: tuple[ChatAttachmentSummary, ...] = ()
 
 
 class HistoryEntry(ContractModel):
@@ -273,6 +309,14 @@ class ConversationTurn(ContractModel):
     turn_id: Identifier
     text: str
     reply: RecommendationTurn | None
+    attachments: tuple[ChatAttachmentSummary, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _serialize_turn(self, handler):
+        data = handler(self)
+        if not self.attachments:
+            data.pop("attachments", None)
+        return data
 
 
 class ConversationHistory(ContractModel):

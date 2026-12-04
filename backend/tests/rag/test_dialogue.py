@@ -280,3 +280,53 @@ def test_scenario_language_routes_to_industrial_panel_and_rack_not_camera():
     assert rack_req.category == "rack_mount_pc"
     assert any(item.attribute == "industrial_alarm" and item.value is True for item in rack_req.requirements)
     assert classify_intent(rack_text, rack_req) == "selection"
+
+
+def test_tech_support_question_does_not_repeat_previous_selection(settings):
+    store = CountingStore(settings.index_path)
+    chat = DialogueChat(
+        "针对一体机显示器出现闪退的问题，建议按以下步骤排查：\n"
+        "1. 重启应用并检查显卡与显示驱动版本是否兼容，可尝试更新或回退稳定版驱动。\n"
+        "2. 核对分辨率与刷新率设置，检查电源适配器供电及内部显示排线是否松动。\n"
+        "3. 查看系统事件日志中的异常模块报错并监测散热温度。"
+    )
+    engine = _engine(settings, chat, store)
+    ipc = index_file(engine, FIXTURES / "specs" / "sp-ipc-670.md", "ipc-670")
+    loads_before = store.loads
+
+    prev_text = "We are sourcing 2U rackmount enterprise/industrial server systems with dual Gigabit LAN and DDR4."
+    previous = (PreviousTurn(text=prev_text, answer="推荐型号 IPC200-Q470"),)
+    followup = "客户的一体机显示器出现闪退情况，这个问题要怎么解决"
+
+    req = extract_requirements(followup, previous)
+    assert classify_intent(followup, req, previous) == "tech_support"
+
+    result = ask(engine, followup, (ipc,), previous_turns=previous)
+    assert result.status == "needs_input"
+    assert result.models == () and result.citations == () and result.manuals == ()
+    assert result.include_report is False
+    assert store.loads == loads_before
+    assert "排查" in result.answer and "IPC200-Q470" not in result.answer
+
+
+def test_standalone_tech_support_and_recommend_boundary(settings):
+    store = CountingStore(settings.index_path)
+    chat = DialogueChat(
+        "工业平板触摸屏偶发失灵建议：1）核对 12V/24V 直流供电接地与抗干扰屏蔽；"
+        "2）重新校准或重装触控驱动并排查 USB/COM 触控线缆；3）检查表面油污与强电磁干扰源。"
+    )
+    engine = _engine(settings, chat, store)
+
+    support = ask(engine, "工业平板电脑现场使用中触摸屏偶尔失灵无响应，应该怎么排查？", ())
+    assert support.status == "needs_input"
+    assert "12V/24V" in support.answer
+    assert support.models == () and store.loads == 0
+
+    fallback_support = ask(_engine(settings, None, store), "现场工控机突然黑屏无显示怎么排查？", ())
+    assert fallback_support.status == "needs_input"
+    assert "排查" in fallback_support.answer and store.loads == 0
+
+    reselect_text = "现场工控机经常死机，帮我重新推荐一款 2U 机架式、双千兆网口工控机"
+    reselect_req = extract_requirements(reselect_text)
+    assert classify_intent(reselect_text, reselect_req) == "selection"
+

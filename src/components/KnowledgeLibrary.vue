@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { IconArrowLeft, IconArrowRight, IconBooks, IconPlus } from "@tabler/icons-vue";
-import { ragWorkspace, workspaceError, type EmbeddingModelOption, type KnowledgeBase } from "../api/ragWorkspace";
+import {
+  ragWorkspace, workspaceError, type EmbeddingModelOption, type KnowledgeBase, type SelectableModelConfig,
+} from "../api/ragWorkspace";
 import DocumentLibrary from "./DocumentLibrary.vue";
 
 const props = defineProps<{ canManage: boolean; baseId: string | null; accountScope?: string }>();
@@ -15,7 +17,11 @@ const dialog = ref<HTMLDialogElement | null>(null);
 const name = ref("");
 const description = ref("");
 const modelId = ref("");
+const textModelConfigId = ref("");
+const visionModelConfigId = ref("");
 const models = ref<EmbeddingModelOption[]>([]);
+const textModels = ref<SelectableModelConfig[]>([]);
+const visionModels = ref<SelectableModelConfig[]>([]);
 const selectableModels = computed(() => models.value.filter(model => model.selectable));
 const loadingModels = ref(false);
 const creating = ref(false);
@@ -24,6 +30,8 @@ const renameDialog = ref<HTMLDialogElement | null>(null);
 const renameTarget = ref<KnowledgeBase | null>(null);
 const renameName = ref("");
 const renameDescription = ref("");
+const renameTextModelConfigId = ref("");
+const renameVisionModelConfigId = ref("");
 const renaming = ref(false);
 const renameError = ref("");
 const selected = computed(() => bases.value.find(base => base.knowledge_base_id === props.baseId));
@@ -39,6 +47,28 @@ function href(id: string) {
 function modelLabel(id: string) {
   return models.value.find(model => model.model_id === id)?.name
     ?? (id === "workspace-default" ? "工作区默认配置" : id);
+}
+
+function formatModelOption(model: SelectableModelConfig) {
+  return `${model.name} · ${model.model_id}${model.active ? "（当前启用）" : ""}`;
+}
+
+function goModelConfig() {
+  dialog.value?.close();
+  renameDialog.value?.close();
+  window.location.hash = "#models";
+}
+
+async function loadCatalog() {
+  loadingModels.value = true;
+  try {
+    const catalog = await ragWorkspace.knowledgeBaseModels();
+    models.value = catalog.embedding_models;
+    textModels.value = catalog.text_models;
+    visionModels.value = catalog.vision_models;
+  } finally {
+    loadingModels.value = false;
+  }
 }
 
 async function load() {
@@ -59,16 +89,17 @@ async function open() {
   name.value = "";
   description.value = "";
   modelId.value = "";
+  textModelConfigId.value = "";
+  visionModelConfigId.value = "";
   formError.value = "";
-  loadingModels.value = true;
   dialog.value?.showModal();
   try {
-    models.value = await ragWorkspace.embeddingModels();
+    await loadCatalog();
     modelId.value = selectableModels.value[0]?.model_id ?? "";
+    const defaultText = textModels.value.find(item => item.active) ?? textModels.value[0];
+    textModelConfigId.value = defaultText?.config_id ?? "";
   } catch (failure) {
     formError.value = workspaceError(failure, () => emit("expired"));
-  } finally {
-    loadingModels.value = false;
   }
 }
 
@@ -81,6 +112,8 @@ async function create() {
       name: name.value.trim(),
       description: description.value.trim(),
       embedding_model_id: modelId.value,
+      text_model_config_id: textModelConfigId.value || null,
+      vision_model_config_id: visionModelConfigId.value || null,
     });
     bases.value = [bases.value[0], base, ...bases.value.slice(1)];
     dialog.value?.close();
@@ -92,12 +125,19 @@ async function create() {
   }
 }
 
-function openRename(base: KnowledgeBase) {
+async function openRename(base: KnowledgeBase) {
   renameTarget.value = base;
   renameName.value = base.name;
   renameDescription.value = base.description ?? "";
+  renameTextModelConfigId.value = base.text_model_config_id ?? "";
+  renameVisionModelConfigId.value = base.vision_model_config_id ?? "";
   renameError.value = "";
   renameDialog.value?.showModal();
+  try {
+    await loadCatalog();
+  } catch (failure) {
+    renameError.value = workspaceError(failure, () => emit("expired"));
+  }
 }
 
 async function saveRename() {
@@ -108,6 +148,8 @@ async function saveRename() {
     const updated = await ragWorkspace.updateKnowledgeBase(renameTarget.value.knowledge_base_id, {
       name: renameName.value.trim(),
       description: renameDescription.value.trim(),
+      text_model_config_id: renameTextModelConfigId.value || null,
+      vision_model_config_id: renameVisionModelConfigId.value || null,
     });
     bases.value = bases.value.map(item =>
       item.knowledge_base_id === updated.knowledge_base_id ? updated : item
@@ -138,7 +180,7 @@ watch(() => props.baseId, id => { if (id === null) void load(); });
         <h2>{{ selected.name }}</h2>
         <p v-if="selected.description" class="muted">{{ selected.description }}</p>
       </div>
-      <button v-if="canManage" class="text-button" type="button" @click="openRename(selected)">重命名</button>
+      <button v-if="canManage" class="text-button" type="button" @click="openRename(selected)">编辑设置</button>
     </div>
     <DocumentLibrary :key="selected.knowledge_base_id" :knowledge-base="selected"
       :can-manage="canManage" :account-scope="accountScope" @expired="emit('expired')" />
@@ -169,6 +211,8 @@ watch(() => props.baseId, id => { if (id === null) void load(); });
           <span v-if="base.description" class="knowledge-base-description">{{ base.description }}</span>
           <span class="knowledge-base-card-meta">
             <span class="muted">{{ modelLabel(base.embedding_model_id) }}</span>
+            <span v-if="base.text_model_name" class="outcome unknown">文本理解：{{ base.text_model_name }}</span>
+            <span v-if="base.vision_model_name" class="outcome unknown">图片理解：{{ base.vision_model_name }}</span>
             <span v-if="base.index_state === 'awaiting_adapter'" class="outcome unknown">索引待接入</span>
           </span>
         </a>
@@ -177,18 +221,25 @@ watch(() => props.baseId, id => { if (id === null) void load(); });
   </section>
   <dialog v-if="canManage" ref="dialog" class="knowledge-base-dialog" aria-labelledby="knowledge-create-title"
     @cancel="creating && $event.preventDefault()">
-    <h2 id="knowledge-create-title">新建知识库</h2>
+    <h2 id="knowledge-create-title">新建通用知识库</h2>
     <form class="knowledge-base-form" @submit.prevent="create">
       <label class="form-field">
-        <span>名称</span>
-        <input v-model="name" name="knowledge-base-name" maxlength="100" required autofocus :disabled="creating" />
+        <span><span class="required-mark" aria-hidden="true">*</span>名称</span>
+        <input v-model="name" name="knowledge-base-name" placeholder="给知识库取一个名字" maxlength="100" required
+          autofocus :disabled="creating" />
       </label>
       <label class="form-field">
         <span>说明（选填）</span>
-        <textarea v-model="description" name="knowledge-base-description" rows="3" maxlength="500" :disabled="creating" />
+        <textarea v-model="description" name="knowledge-base-description" rows="2" maxlength="500"
+          placeholder="描述适用行业或资料范围" :disabled="creating" />
       </label>
       <label class="form-field">
-        <span>索引模型</span>
+        <span class="field-label-row">
+          <span><span class="required-mark" aria-hidden="true">*</span>索引模型（vectorModel）</span>
+          <span class="field-help-tip" tabindex="0"
+            title="用于将文档片段向量化并执行语义检索，对应「模型 API 配置 → 索引模型（vectorModel）」与本地离线模型。"
+            aria-label="索引模型说明">?</span>
+        </span>
         <select v-model="modelId" name="knowledge-base-model" required :disabled="loadingModels || creating">
           <option value="" disabled>{{ loadingModels ? "正在读取模型…" : "选择索引模型" }}</option>
           <option v-for="model in selectableModels" :key="model.model_id" :value="model.model_id">
@@ -196,8 +247,44 @@ watch(() => props.baseId, id => { if (id === null) void load(); });
           </option>
         </select>
       </label>
-      <p v-if="!loadingModels && !formError && selectableModels.length < models.length" class="muted">
-        本地索引模型通过可用性检查后会出现在此处。
+      <p v-if="!loadingModels && !formError && selectableModels.length < models.length" class="muted field-note">
+        本地索引模型通过可用性检查后会出现在此处，也可在「模型 API 配置 → 索引模型（vectorModel）」添加远程向量模型。
+      </p>
+      <label class="form-field">
+        <span class="field-label-row">
+          <span><span class="required-mark" aria-hidden="true">*</span>文本理解模型（agentModel）</span>
+          <span class="field-help-tip" tabindex="0"
+            title="用于该知识库的文档理解与选型推理，对应「模型 API 配置 → 文本理解模型（agentModel）」。未指定时跟随工作区当前启用模型。"
+            aria-label="文本理解模型说明">?</span>
+        </span>
+        <select v-model="textModelConfigId" name="knowledge-base-text-model" :disabled="loadingModels || creating">
+          <option value="">跟随工作区当前启用模型</option>
+          <option v-for="model in textModels" :key="model.config_id" :value="model.config_id">
+            {{ formatModelOption(model) }}
+          </option>
+        </select>
+      </label>
+      <p v-if="!loadingModels && !textModels.length" class="muted field-note">
+        暂无已测试的文本理解模型，
+        <button class="field-hint-link" type="button" @click="goModelConfig">前往模型 API 配置添加</button>
+      </p>
+      <label class="form-field">
+        <span class="field-label-row">
+          <span>图片理解模型（vlmModel）</span>
+          <span class="field-help-tip" tabindex="0"
+            title="用于识别产品图片手册及扫描图文资料，对应「模型 API 配置 → 图片理解模型（vlmModel）」。留空则跟随工作区启用配置。"
+            aria-label="图片理解模型说明">?</span>
+        </span>
+        <select v-model="visionModelConfigId" name="knowledge-base-vision-model" :disabled="loadingModels || creating">
+          <option value="">跟随工作区配置（暂不单独指定）</option>
+          <option v-for="model in visionModels" :key="model.config_id" :value="model.config_id">
+            {{ formatModelOption(model) }}
+          </option>
+        </select>
+      </label>
+      <p v-if="!loadingModels && !visionModels.length" class="muted field-note">
+        未配置图片理解模型？
+        <button class="field-hint-link" type="button" @click="goModelConfig">前往模型 API 配置添加</button>
       </p>
       <p v-if="formError" class="b1-error" role="alert">{{ formError }}</p>
       <div class="b2-actions">
@@ -209,15 +296,46 @@ watch(() => props.baseId, id => { if (id === null) void load(); });
   </dialog>
   <dialog v-if="canManage" ref="renameDialog" class="knowledge-base-dialog" aria-labelledby="knowledge-rename-title"
     @cancel="renaming && $event.preventDefault()">
-    <h2 id="knowledge-rename-title">重命名知识库</h2>
+    <h2 id="knowledge-rename-title">编辑知识库设置</h2>
     <form class="knowledge-base-form" @submit.prevent="saveRename">
       <label class="form-field">
-        <span>名称</span>
+        <span><span class="required-mark" aria-hidden="true">*</span>名称</span>
         <input v-model="renameName" name="knowledge-base-rename-name" maxlength="100" required autofocus :disabled="renaming" />
       </label>
       <label class="form-field">
         <span>说明（选填）</span>
-        <textarea v-model="renameDescription" name="knowledge-base-rename-description" rows="3" maxlength="500" :disabled="renaming" />
+        <textarea v-model="renameDescription" name="knowledge-base-rename-description" rows="2" maxlength="500" :disabled="renaming" />
+      </label>
+      <p v-if="renameTarget" class="muted field-note">
+        索引模型（vectorModel）：{{ modelLabel(renameTarget.embedding_model_id) }}（如需变更请前往下方「索引管理」重建索引）
+      </p>
+      <label class="form-field">
+        <span class="field-label-row">
+          <span><span class="required-mark" aria-hidden="true">*</span>文本理解模型（agentModel）</span>
+          <span class="field-help-tip" tabindex="0"
+            title="用于该知识库的文档理解与选型推理，对应「模型 API 配置 → 文本理解模型（agentModel）」。未指定时跟随工作区当前启用模型。"
+            aria-label="文本理解模型说明">?</span>
+        </span>
+        <select v-model="renameTextModelConfigId" name="knowledge-base-rename-text-model" :disabled="loadingModels || renaming">
+          <option value="">跟随工作区当前启用模型</option>
+          <option v-for="model in textModels" :key="model.config_id" :value="model.config_id">
+            {{ formatModelOption(model) }}
+          </option>
+        </select>
+      </label>
+      <label class="form-field">
+        <span class="field-label-row">
+          <span>图片理解模型（vlmModel）</span>
+          <span class="field-help-tip" tabindex="0"
+            title="用于识别产品图片手册及扫描图文资料，对应「模型 API 配置 → 图片理解模型（vlmModel）」。留空则跟随工作区启用配置。"
+            aria-label="图片理解模型说明">?</span>
+        </span>
+        <select v-model="renameVisionModelConfigId" name="knowledge-base-rename-vision-model" :disabled="loadingModels || renaming">
+          <option value="">跟随工作区配置（暂不单独指定）</option>
+          <option v-for="model in visionModels" :key="model.config_id" :value="model.config_id">
+            {{ formatModelOption(model) }}
+          </option>
+        </select>
       </label>
       <p v-if="renameError" class="b1-error" role="alert">{{ renameError }}</p>
       <div class="b2-actions">

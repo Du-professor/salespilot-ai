@@ -72,16 +72,34 @@ class KnowledgeBaseAclUpdate(ContractModel):
     grants: tuple[KnowledgeBaseGrant, ...] = Field(default=(), max_length=200)
 
 
+class SelectableModelConfig(ContractModel):
+    config_id: Identifier
+    name: str
+    model_id: str
+    provider: str
+    active: bool = False
+
+
+class KnowledgeBaseModelCatalog(ContractModel):
+    embedding_models: tuple[EmbeddingModelOption, ...]
+    text_models: tuple[SelectableModelConfig, ...] = ()
+    vision_models: tuple[SelectableModelConfig, ...] = ()
+
+
 class KnowledgeBaseCreate(ContractModel):
     name: Annotated[Text, Field(max_length=100)]
     description: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, max_length=500)] = ""
     embedding_model_id: Identifier = DEFAULT_MODEL_ID
     access_policy: AccessPolicy = "org_published"
+    text_model_config_id: Identifier | None = None
+    vision_model_config_id: Identifier | None = None
 
 
 class KnowledgeBaseUpdate(ContractModel):
     name: Annotated[Text, Field(max_length=100)]
     description: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, max_length=500)] | None = None
+    text_model_config_id: Identifier | None = None
+    vision_model_config_id: Identifier | None = None
 
 
 class KnowledgeBase(KnowledgeBaseCreate):
@@ -89,6 +107,8 @@ class KnowledgeBase(KnowledgeBaseCreate):
     index_state: Literal["legacy", "awaiting_adapter", "building", "available", "failed"]
     active_index_version: Identifier | None = None
     embedding_model_revision: str | None = None
+    text_model_name: str | None = None
+    vision_model_name: str | None = None
 
 
 DEFAULT_BASE = KnowledgeBase(
@@ -100,7 +120,8 @@ DEFAULT_BASE = KnowledgeBase(
 )
 _COLUMNS = (
     "knowledge_base_id, name, description, embedding_model_id, "
-    "embedding_model_revision, active_index_version, index_state, access_policy"
+    "embedding_model_revision, active_index_version, index_state, access_policy, "
+    "text_model_config_id, vision_model_config_id"
 )
 
 
@@ -171,10 +192,20 @@ def require_base(connection: sqlite3.Connection, actor: Principal, base_id: str)
 def index_scope(connection: sqlite3.Connection, org_id: str, base_id: str) -> dict:
     if base_id == DEFAULT_BASE_ID:
         override = connection.execute(
-            "SELECT name, description FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?",
+            """SELECT name, description, text_model_config_id, vision_model_config_id
+            FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?""",
             (org_id, DEFAULT_BASE_ID),
         ).fetchone()
-        extra = {"name": override["name"], "description": override["description"]} if override is not None else {}
+        extra = (
+            {
+                "name": override["name"],
+                "description": override["description"],
+                "text_model_config_id": override["text_model_config_id"],
+                "vision_model_config_id": override["vision_model_config_id"],
+            }
+            if override is not None
+            else {}
+        )
         activated = connection.execute(
             """SELECT index_version, embedding_model_id, embedding_model_revision
             FROM library_index_activations
@@ -253,6 +284,37 @@ def set_base_index_state(connection: sqlite3.Connection, org_id: str, base_id: s
     )
 
 
+def _with_model_names(request: Request, org_id: str, bases: list[KnowledgeBase]) -> list[KnowledgeBase]:
+    model_store = getattr(request.app.state, "model_configs", None)
+    if model_store is None or not bases:
+        return bases
+    names = model_store.names_by_id(org_id)
+    return [
+        base.model_copy(update={
+            "text_model_name": names.get(base.text_model_config_id) if base.text_model_config_id else None,
+            "vision_model_name": names.get(base.vision_model_config_id) if base.vision_model_config_id else None,
+        })
+        for base in bases
+    ]
+
+
+def _validate_kb_models(
+    request: Request,
+    actor: Principal,
+    text_model_config_id: str | None,
+    vision_model_config_id: str | None,
+) -> None:
+    model_store = getattr(request.app.state, "model_configs", None)
+    if text_model_config_id is not None:
+        if model_store is None:
+            raise ApiProblem(409, "model_config_unavailable", "模型配置服务未就绪。")
+        model_store.validate_selectable(actor.org_id, text_model_config_id, "chat")
+    if vision_model_config_id is not None:
+        if model_store is None:
+            raise ApiProblem(409, "model_config_unavailable", "模型配置服务未就绪。")
+        model_store.validate_selectable(actor.org_id, vision_model_config_id, "parser")
+
+
 @router.get("/knowledge-bases", response_model=list[KnowledgeBase])
 def list_knowledge_bases(request: Request, actor: Actor):
     require_permission(actor, "catalog:read")
@@ -268,7 +330,8 @@ def list_knowledge_bases(request: Request, actor: Actor):
             row for row in rows
             if can_access_base(connection, actor, row["knowledge_base_id"])
         ]
-    return [active_default, *(KnowledgeBase(**dict(row)) for row in visible_rows)]
+    bases = [active_default, *(KnowledgeBase(**dict(row)) for row in visible_rows)]
+    return _with_model_names(request, actor.org_id, bases)
 
 
 @router.get("/embedding-models", response_model=list[EmbeddingModelOption])
@@ -277,11 +340,32 @@ def list_embedding_models(actor: Actor, models: ModelOptions):
     return models
 
 
+@router.get("/knowledge-base-models", response_model=KnowledgeBaseModelCatalog)
+def list_knowledge_base_models(request: Request, actor: Actor, models: ModelOptions):
+    """Return selectable embedding, text-understanding (chat), and vision/parser models for KB creation."""
+    require_permission(actor, "workspace:manage")
+    model_store = getattr(request.app.state, "model_configs", None)
+    text_models = (
+        tuple(SelectableModelConfig(**item) for item in model_store.options_for_capability(actor.org_id, "chat"))
+        if model_store is not None else ()
+    )
+    vision_models = (
+        tuple(SelectableModelConfig(**item) for item in model_store.options_for_capability(actor.org_id, "parser"))
+        if model_store is not None else ()
+    )
+    return KnowledgeBaseModelCatalog(
+        embedding_models=models,
+        text_models=text_models,
+        vision_models=vision_models,
+    )
+
+
 @router.post("/knowledge-bases", status_code=201, response_model=KnowledgeBase, dependencies=[Depends(check_origin)])
 def create_knowledge_base(body: KnowledgeBaseCreate, request: Request, actor: Actor, models: ModelOptions):
     require_permission(actor, "workspace:manage")
     if not any(model.model_id == body.embedding_model_id and model.selectable for model in models):
         raise ApiProblem(409, "embedding_model_unavailable", "请选择当前可用的索引模型。")
+    _validate_kb_models(request, actor, body.text_model_config_id, body.vision_model_config_id)
     base_id = uuid4().hex
     with request.app.state.database.connect() as connection:
         default_name = index_scope(connection, actor.org_id, DEFAULT_BASE_ID).get("name", DEFAULT_BASE_NAME)
@@ -289,22 +373,25 @@ def create_knowledge_base(body: KnowledgeBaseCreate, request: Request, actor: Ac
             raise ApiProblem(409, "knowledge_base_exists", "已有同名知识库。")
         inserted = connection.execute(
             """INSERT INTO library_knowledge_bases
-            (org_id, knowledge_base_id, name, name_key, description, embedding_model_id, access_policy, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING knowledge_base_id""",
+            (org_id, knowledge_base_id, name, name_key, description, embedding_model_id, access_policy,
+             text_model_config_id, vision_model_config_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING knowledge_base_id""",
             (actor.org_id, base_id, body.name, body.name.casefold(), body.description,
-             body.embedding_model_id, body.access_policy, datetime.now(UTC).isoformat()),
+             body.embedding_model_id, body.access_policy,
+             body.text_model_config_id, body.vision_model_config_id, datetime.now(UTC).isoformat()),
         ).fetchone()
         if inserted is None:
             raise ApiProblem(409, "knowledge_base_exists", "已有同名知识库。")
         record_audit(connection, org_id=actor.org_id, user_id=actor.user_id, action="knowledge_base_created",
                      request_id=request.state.request_id, object_id=base_id)
-    return KnowledgeBase(
+    created = KnowledgeBase(
         **body.model_dump(),
         knowledge_base_id=base_id,
         index_state="awaiting_adapter",
         active_index_version=None,
         embedding_model_revision=None,
     )
+    return _with_model_names(request, actor.org_id, [created])[0]
 
 
 @router.patch(
@@ -319,6 +406,14 @@ def update_knowledge_base(
     name = body.name.strip()
     name_key = name.casefold()
     now = datetime.now(UTC).isoformat()
+    has_text_model = "text_model_config_id" in body.model_fields_set
+    has_vision_model = "vision_model_config_id" in body.model_fields_set
+    _validate_kb_models(
+        request,
+        actor,
+        body.text_model_config_id if has_text_model else None,
+        body.vision_model_config_id if has_vision_model else None,
+    )
     with request.app.state.database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         default_scope = index_scope(connection, actor.org_id, DEFAULT_BASE_ID)
@@ -334,20 +429,28 @@ def update_knowledge_base(
             raise ApiProblem(409, "knowledge_base_exists", "已有同名知识库。")
         if knowledge_base_id == DEFAULT_BASE_ID:
             description = body.description if body.description is not None else default_scope.get("description", "")
+            text_model_id = body.text_model_config_id if has_text_model else default_scope.get("text_model_config_id")
+            vision_model_id = (
+                body.vision_model_config_id if has_vision_model else default_scope.get("vision_model_config_id")
+            )
             try:
                 connection.execute(
                     """INSERT INTO library_knowledge_bases
                     (org_id, knowledge_base_id, name, name_key, description, embedding_model_id,
-                     embedding_model_revision, active_index_version, index_state, access_policy, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'org_published', ?)
+                     embedding_model_revision, active_index_version, index_state, access_policy,
+                     text_model_config_id, vision_model_config_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'org_published', ?, ?, ?)
                     ON CONFLICT (org_id, knowledge_base_id) DO UPDATE SET
                         name=excluded.name,
                         name_key=excluded.name_key,
-                        description=excluded.description""",
+                        description=excluded.description,
+                        text_model_config_id=excluded.text_model_config_id,
+                        vision_model_config_id=excluded.vision_model_config_id""",
                     (
                         actor.org_id, DEFAULT_BASE_ID, name, name_key, description,
                         default_scope["embedding_model_id"], default_scope.get("embedding_model_revision"),
-                        default_scope.get("active_index_version"), default_scope.get("index_state", "legacy"), now,
+                        default_scope.get("active_index_version"), default_scope.get("index_state", "legacy"),
+                        text_model_id, vision_model_id, now,
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -356,7 +459,8 @@ def update_knowledge_base(
                 connection, org_id=actor.org_id, user_id=actor.user_id, action="knowledge_base_updated",
                 request_id=request.state.request_id, object_id=DEFAULT_BASE_ID,
             )
-            return DEFAULT_BASE.model_copy(update=index_scope(connection, actor.org_id, DEFAULT_BASE_ID))
+            updated_default = DEFAULT_BASE.model_copy(update=index_scope(connection, actor.org_id, DEFAULT_BASE_ID))
+            return _with_model_names(request, actor.org_id, [updated_default])[0]
 
         existing = connection.execute(
             f"SELECT {_COLUMNS} FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?",
@@ -365,12 +469,14 @@ def update_knowledge_base(
         if existing is None:
             raise ApiProblem(404, "knowledge_base_not_found", "找不到可访问的知识库。")
         description = body.description if body.description is not None else existing["description"]
+        text_model_id = body.text_model_config_id if has_text_model else existing["text_model_config_id"]
+        vision_model_id = body.vision_model_config_id if has_vision_model else existing["vision_model_config_id"]
         try:
             connection.execute(
                 """UPDATE library_knowledge_bases
-                SET name=?, name_key=?, description=?
+                SET name=?, name_key=?, description=?, text_model_config_id=?, vision_model_config_id=?
                 WHERE org_id=? AND knowledge_base_id=?""",
-                (name, name_key, description, actor.org_id, knowledge_base_id),
+                (name, name_key, description, text_model_id, vision_model_id, actor.org_id, knowledge_base_id),
             )
         except sqlite3.IntegrityError:
             raise ApiProblem(409, "knowledge_base_exists", "已有同名知识库。") from None
@@ -382,7 +488,7 @@ def update_knowledge_base(
             f"SELECT {_COLUMNS} FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?",
             (actor.org_id, knowledge_base_id),
         ).fetchone()
-    return KnowledgeBase(**dict(updated))
+    return _with_model_names(request, actor.org_id, [KnowledgeBase(**dict(updated))])[0]
 
 
 @router.get("/knowledge-bases/{knowledge_base_id}/acl", response_model=KnowledgeBaseAcl)

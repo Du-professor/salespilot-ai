@@ -197,6 +197,9 @@ def industrial_requirements(text: str, previous_text: str = "") -> RequirementSe
     previous = list(read_specs(previous_text))
     current_kind = next((item.value for item in current if item.attribute == "industrial_kind"), None)
     previous_kind = next((item.value for item in previous if item.attribute == "industrial_kind"), None)
+    # Only inherit prior industrial specs when the current turn mentions specs, constraints, or selection intent.
+    if not current and not re.search(r"必须|硬性|不得|不能|至少|不超过|手册|报告|推荐|选型", _normal(text)):
+        return None
     kind = current_kind or previous_kind
     if kind is None:
         return None
@@ -209,7 +212,8 @@ def industrial_requirements(text: str, previous_text: str = "") -> RequirementSe
     merged = (*current, *(item for item in previous if item.attribute not in current_fields))
     requirements = tuple(
         Requirement(attribute=item.attribute, label=FIELDS[item.attribute], operator="eq",
-                    value=item.value, unit=item.unit, sentence=(text if item in current else previous_text))
+                    value=item.value, unit=item.unit, sentence=(text if item in current else previous_text),
+                    source=("current" if item in current else "previous"))
         for item in merged
     )
     unsupported = next((

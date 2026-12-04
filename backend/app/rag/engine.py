@@ -39,7 +39,7 @@ from .chat import ChatModel, build_chat
 from .chunking import build_chunks
 from .config import RagSettings
 from .embeddings import build_embeddings
-from .graph import RecommendationGraph
+from .graph import RecommendationGraph, _accepts_two_args
 from .model_catalog import WORKSPACE_MODEL_ID, WORKSPACE_REVISION
 from .model_registry import RagModelRegistry
 from .models import ScoredChunk, StructuredDraft
@@ -89,14 +89,14 @@ class SqliteRagEngine:
         store: RagChunkStore | None = None,
         embedder: Embeddings | None = None,
         chat: ChatModel | None = None,
-        chat_resolver: Callable[[str], ChatModel | None] | None = None,
+        chat_resolver: Callable[..., ChatModel | None] | None = None,
         model_registry: RagModelRegistry | None = None,
         models_dir: Path | None = None,
         local_factory=None,
         reranker: Reranker | None = None,
         remote_embedding_resolver=None,
         reranker_resolver: Callable[[str], Reranker | None] | None = None,
-        parser_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
+        parser_resolver: Callable[..., tuple[str, str | None] | None] | None = None,
     ):
         self.settings = settings
         self.store = store or build_rag_store(settings)
@@ -112,6 +112,7 @@ class SqliteRagEngine:
         self.reranker = reranker if reranker is not None else build_reranker(settings)
         self.reranker_resolver = reranker_resolver
         self.parser_resolver = parser_resolver
+        self._parser_resolver_scoped = _accepts_two_args(parser_resolver)
         self.graph = RecommendationGraph(
             store=self.store,
             embedder=self.embedder,
@@ -290,7 +291,13 @@ class SqliteRagEngine:
             raise RagDocumentError("文件内容为空，无法索引。")
         target = self._target(org_id, document)
         embedder = self._embedder_for_target(target)
-        external_parser = self.parser_resolver(org_id) if self.parser_resolver is not None else None
+        external_parser = None
+        if self.parser_resolver is not None:
+            external_parser = (
+                self.parser_resolver(org_id, document.vision_model_config_id)
+                if self._parser_resolver_scoped
+                else self.parser_resolver(org_id)
+            )
         if external_parser is not None:
             sections = parse_document(
                 document.filename, payload, self.settings.docling_artifacts, external_parser=external_parser,

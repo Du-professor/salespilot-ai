@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import math
 import sqlite3
@@ -233,8 +235,92 @@ class ModelConfigs:
         secret = self._decrypt(row)
         return base_url, (secret.get_secret_value() if secret is not None else None)
 
-    def chat_for_org(self, org_id: str) -> OpenAICompatibleChat | None:
-        row = self.active(org_id, "chat")
+    @staticmethod
+    def _uses_vlm_chat(row: sqlite3.Row) -> bool:
+        return row["provider"] != "custom"
+
+    def _vlm(self, row: sqlite3.Row, *, testing: bool = False) -> OpenAICompatibleChat:
+        provider, base_url = self.endpoint(row["provider"], row["base_url"])
+        return OpenAICompatibleChat(
+            model=row["model_id"],
+            api_key=self._decrypt(row),
+            base_url=base_url,
+            timeout=20 if testing else 60,
+            max_retries=0 if testing else 1,
+            requires_api_key=provider.requires_key,
+            disable_thinking=provider.provider == "deepseek",
+        )
+
+    @staticmethod
+    def _probe_png_bytes() -> bytes:
+        try:
+            from PIL import Image, ImageDraw
+
+            image = Image.new("RGB", (180, 56), "white")
+            draw = ImageDraw.Draw(image)
+            draw.text((14, 18), "SalesPilot VLM", fill="black")
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            return buf.getvalue()
+        except ImportError:
+            return base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+            )
+
+    def _resolve_row_for_org(self, org_id: str, capability: Capability, config_id: str | None) -> sqlite3.Row | None:
+        if config_id is not None:
+            with self.database.connect() as connection:
+                row = connection.execute(
+                    """SELECT * FROM model_configs
+                    WHERE org_id=? AND config_id=? AND capability=? AND test_status='passed'""",
+                    (org_id, config_id, capability),
+                ).fetchone()
+            if row is not None:
+                return row
+        return self.active(org_id, capability)
+
+    def options_for_capability(self, org_id: str, capability: Capability) -> list[dict]:
+        """List passed model configurations for a capability, ordered with the active one first."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """SELECT config_id, name, model_id, provider, active FROM model_configs
+                WHERE org_id=? AND capability=? AND test_status='passed'
+                ORDER BY active DESC, name, config_id""",
+                (org_id, capability),
+            ).fetchall()
+        return [
+            {
+                "config_id": row["config_id"],
+                "name": row["name"],
+                "model_id": row["model_id"],
+                "provider": row["provider"],
+                "active": bool(row["active"]),
+            }
+            for row in rows
+        ]
+
+    def validate_selectable(self, org_id: str, config_id: str, capability: Capability) -> sqlite3.Row:
+        """Verify that a bound model configuration exists, matches capability, and passed probe testing."""
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM model_configs WHERE org_id=? AND config_id=? AND capability=?",
+                (org_id, config_id, capability),
+            ).fetchone()
+        if row is None or row["test_status"] != "passed":
+            raise ApiProblem(409, "model_config_unavailable", "请选择已测试通过的可用模型配置。")
+        return row
+
+    def names_by_id(self, org_id: str) -> dict[str, str]:
+        """Return display names keyed by config_id for rendering bound models on knowledge bases."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT config_id, name FROM model_configs WHERE org_id=?",
+                (org_id,),
+            ).fetchall()
+        return {row["config_id"]: row["name"] for row in rows}
+
+    def chat_for_org(self, org_id: str, config_id: str | None = None) -> OpenAICompatibleChat | None:
+        row = self._resolve_row_for_org(org_id, "chat", config_id)
         if row is None:
             return None
         try:
@@ -251,12 +337,12 @@ class ModelConfigs:
         except ApiProblem as exc:
             raise RagUnavailable(str(exc)) from None
 
-    def parser_for_org(self, org_id: str) -> tuple[str, str | None] | None:
-        row = self.active(org_id, "parser")
+    def parser_for_org(self, org_id: str, config_id: str | None = None) -> tuple[str, str | None] | OpenAICompatibleChat | None:
+        row = self._resolve_row_for_org(org_id, "parser", config_id)
         if row is None:
             return None
         try:
-            return self._parser_endpoint(row)
+            return self._vlm(row) if self._uses_vlm_chat(row) else self._parser_endpoint(row)
         except ApiProblem as exc:
             raise RagUnavailable(str(exc)) from None
 
@@ -336,17 +422,25 @@ class ModelConfigs:
                     raise RagUnavailable("重排接口未返回有效分数列表。")
                 status, message = "passed", "连接成功，重排接口验证通过。"
             else:
-                base_url, api_key = self._parser_endpoint(row)
-                sections = call_external_parser(
-                    "probe.pdf",
-                    b"%PDF-1.4\n% SalesPilot parser probe\n",
-                    base_url=base_url,
-                    api_key=api_key,
-                    timeout=15.0,
-                )
-                if not sections:
-                    raise RagUnavailable("文档解析服务未返回有效分段。")
-                status, message = "passed", "连接成功，文档解析服务验证通过。"
+                if self._uses_vlm_chat(row):
+                    extracted = self._vlm(row, testing=True).understand_image(
+                        "probe.png", self._probe_png_bytes(), "image/png",
+                    )
+                    if not extracted.strip():
+                        raise RagUnavailable("图片理解服务未返回有效识别文字。")
+                    status, message = "passed", "连接成功，图片理解（VLM）能力验证通过。"
+                else:
+                    base_url, api_key = self._parser_endpoint(row)
+                    sections = call_external_parser(
+                        "probe.pdf",
+                        b"%PDF-1.4\n% SalesPilot parser probe\n",
+                        base_url=base_url,
+                        api_key=api_key,
+                        timeout=15.0,
+                    )
+                    if not sections:
+                        raise RagUnavailable("文档解析服务未返回有效分段。")
+                    status, message = "passed", "连接成功，文档解析服务验证通过。"
         except (ChatServiceError, RagUnavailable, ApiProblem, ValueError) as exc:
             status, message = "failed", str(exc)
         with self.database.connect() as connection:
@@ -376,7 +470,7 @@ class ModelConfigs:
             elif capability == "rerank":
                 self._reranker(row)
             else:
-                self._parser_endpoint(row)
+                self._vlm(row) if self._uses_vlm_chat(row) else self._parser_endpoint(row)
             connection.execute(
                 "UPDATE model_configs SET active=0 WHERE org_id=? AND capability=? AND active=1",
                 (actor.org_id, capability),

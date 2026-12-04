@@ -1,5 +1,9 @@
+import re
+import shutil
+import tempfile
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
@@ -13,14 +17,22 @@ from app.auth.sessions import Principal
 from app.contracts import ApiError
 from app.contracts.common import Identifier
 from app.contracts.rag_workspace import (
-    ConversationHistory, ConversationList, ConversationSummary, ConversationTurn, ConversationUpdate,
-    HistoryEntry, LocatedCitation, ManualAttachment, PreviousTurn, RagContext, RagDocumentError, RagIndexConflict,
-    RagModelInvalid, RagModelUnavailable, RagRecommendation, RagUnavailable, RecommendationInput, RecommendationTurn,
+    ChatAttachmentSummary, ConversationHistory, ConversationList, ConversationSummary, ConversationTurn,
+    ConversationUpdate, HistoryEntry, LocatedCitation, ManualAttachment, PreviousTurn, RagContext, RagDocumentError,
+    RagIndexConflict, RagModelInvalid, RagModelUnavailable, RagRecommendation, RagUnavailable, RecommendationInput,
+    RecommendationTurn, SpeechTranscription,
+)
+from app.infrastructure.chat_attachments import (
+    CHAT_AUDIO_MAX_BYTES, CHAT_DOCUMENT_MAX_BYTES, bind_attachments_to_turn, cleanup_conversation_attachments,
+    delete_draft_attachment, load_attachments_by_turn, resolve_pending_turn_attachments, save_and_parse_chat_attachment,
+    stream_chat_attachment, transcribe_audio_upload,
 )
 from app.infrastructure.library import download_response, published_documents
 from app.infrastructure.sqlite import record_audit
 from app.infrastructure.telemetry import record_retrieval_event
+from app.infrastructure.uploads import stream_multipart_upload
 
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 router = APIRouter(prefix="/recommendations", tags=["recommendations"])
 Actor = Annotated[Principal, Depends(require_principal)]
 HISTORY_PAGE_SIZE = 50
@@ -59,13 +71,18 @@ def _sources(reply) -> set[tuple[str, str]]:
     return {_key(item) for item in (*reply.citations, *reply.manuals)}
 
 
+def _effective_user_text(body: RecommendationInput) -> str:
+    return body.text or "请结合上传的附件进行产品选型或技术分析。"
+
+
 def _prior_request(connection, owner, body):
+    expected_text = _effective_user_text(body)
     row = connection.execute(
         """SELECT conversation_id, knowledge_base_id, user_text, response_json FROM rag_recommendation_turns
         WHERE org_id=? AND user_id=? AND client_request_id=?""", (*owner, body.client_request_id),
     ).fetchone()
     if row is not None and (
-        row["conversation_id"] != body.conversation_id or row["user_text"] != body.text
+        row["conversation_id"] != body.conversation_id or row["user_text"] != expected_text
         or row["knowledge_base_id"] != body.knowledge_base_id
     ):
         raise ApiProblem(409, "recommendation_request_conflict", "这条请求已用于其他内容或知识库。")
@@ -133,6 +150,91 @@ def _generate(engine, context) -> RagRecommendation:
         raise ApiProblem(502, "rag_invalid_response", "选型 Agent 未返回可使用的推荐。") from None
 
 
+@router.post("/attachments", response_model=ChatAttachmentSummary, status_code=201, dependencies=[Depends(check_origin)])
+async def upload_chat_attachment(request: Request, actor: Actor):
+    require_permission(actor, "selection:run")
+    temp_dir = Path(tempfile.mkdtemp(prefix="sp_chat_att_"))
+    dest = temp_dir / "payload.bin"
+    try:
+        fields, filename, size_bytes, digest = await stream_multipart_upload(
+            request, dest, max_bytes=CHAT_DOCUMENT_MAX_BYTES,
+        )
+        conversation_id = (fields.get("conversation_id") or "").strip()
+        knowledge_base_id = (fields.get("knowledge_base_id") or DEFAULT_BASE_ID).strip() or DEFAULT_BASE_ID
+        if not _IDENTIFIER_RE.fullmatch(conversation_id):
+            raise ApiProblem(422, "invalid_conversation_id", "缺少或无效的会话标识。")
+        if not _IDENTIFIER_RE.fullmatch(knowledge_base_id):
+            raise ApiProblem(422, "invalid_knowledge_base_id", "无效的知识库标识。")
+        if not filename:
+            raise ApiProblem(422, "invalid_file", "请提供待上传的文件。")
+        with request.app.state.database.connect() as connection:
+            _require_active_conversation(connection, (actor.org_id, actor.user_id, conversation_id))
+            require_base(connection, actor, knowledge_base_id)
+            scope = index_scope(connection, actor.org_id, knowledge_base_id)
+        summary = save_and_parse_chat_attachment(
+            request.app.state,
+            actor,
+            conversation_id=conversation_id,
+            filename=filename,
+            source_path=dest,
+            size_bytes=size_bytes,
+            digest=digest,
+            vision_model_config_id=scope.get("vision_model_config_id"),
+        )
+        with request.app.state.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record_audit(
+                connection,
+                org_id=actor.org_id,
+                user_id=actor.user_id,
+                action="chat_attachment_uploaded",
+                request_id=request.state.request_id,
+                object_id=summary.attachment_id,
+            )
+        return summary
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@router.get("/attachments/{attachment_id}/content")
+def get_chat_attachment_content(attachment_id: Identifier, request: Request, actor: Actor):
+    require_permission(actor, "selection:run")
+    return stream_chat_attachment(
+        request.app.state.database,
+        request.app.state.object_store,
+        org_id=actor.org_id,
+        user_id=actor.user_id,
+        attachment_id=attachment_id,
+    )
+
+
+@router.delete("/attachments/{attachment_id}", status_code=204, dependencies=[Depends(check_origin)])
+def remove_chat_attachment(attachment_id: Identifier, request: Request, actor: Actor):
+    require_permission(actor, "selection:run")
+    delete_draft_attachment(
+        request.app.state.database,
+        request.app.state.object_store,
+        org_id=actor.org_id,
+        user_id=actor.user_id,
+        attachment_id=attachment_id,
+    )
+
+
+@router.post("/transcribe", response_model=SpeechTranscription, dependencies=[Depends(check_origin)])
+async def transcribe_speech(request: Request, actor: Actor):
+    require_permission(actor, "selection:run")
+    temp_dir = Path(tempfile.mkdtemp(prefix="sp_chat_audio_"))
+    dest = temp_dir / "audio.bin"
+    try:
+        _, filename, _, _ = await stream_multipart_upload(
+            request, dest, max_bytes=CHAT_AUDIO_MAX_BYTES,
+        )
+        payload = dest.read_bytes()
+        return transcribe_audio_upload(filename or "voice.webm", payload)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 @router.post(
     "/turns", response_model=RecommendationTurn, dependencies=[Depends(check_origin)],
     responses={502: {"model": ApiError}, 503: {"model": ApiError}},
@@ -142,6 +244,7 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
     database = request.app.state.database
     owner = (actor.org_id, actor.user_id)
     scope = (*owner, body.conversation_id)
+    user_text = _effective_user_text(body)
     with database.connect() as connection:
         connection.execute("BEGIN")
         _require_active_conversation(connection, scope)
@@ -157,6 +260,13 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
         visible = {_key(doc): doc for doc in documents}
         if prior is not None:
             return _replay(prior, visible.keys())
+        att_summaries, att_contexts = resolve_pending_turn_attachments(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            conversation_id=body.conversation_id,
+            attachment_ids=body.attachment_ids,
+        )
 
     previous_turns = []
     context_sources = set()
@@ -168,11 +278,13 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
             context_sources.update(sources)
     t0 = time.perf_counter()
     generated = _generate(request.app.state.rag_engine, RagContext(
-        org_id=actor.org_id, user_id=actor.user_id, text=body.text,
+        org_id=actor.org_id, user_id=actor.user_id, text=user_text,
         previous_turns=tuple(previous_turns), documents=documents,
         knowledge_base_id=base_scope["knowledge_base_id"],
         index_version=base_scope["active_index_version"],
         embedding_model_id=base_scope["embedding_model_id"],
+        text_model_config_id=base_scope.get("text_model_config_id"),
+        attachments=tuple(att_contexts),
     ))
     latency_ms = (time.perf_counter() - t0) * 1000.0
     if not _sources(generated) <= visible.keys():
@@ -188,7 +300,7 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
         hit_count=len(generated.citations),
         top_score=None,
         latency_ms=latency_ms,
-        query_text=body.text,
+        query_text=user_text,
     )
     manuals = tuple(
         ManualAttachment(document_id=key[0], version=key[1], filename=visible[key].filename)
@@ -200,6 +312,7 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
         citations=tuple(LocatedCitation(**item.model_dump(), filename=visible[_key(item)].filename)
                         for item in generated.citations),
         manuals=manuals, has_report=generated.include_report,
+        attachments=tuple(att_summaries),
     )
     archived = bool(turn.manuals or turn.has_report)
     with database.connect() as connection:
@@ -224,8 +337,16 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
             """INSERT INTO rag_recommendation_turns
             (turn_id, org_id, user_id, conversation_id, knowledge_base_id, client_request_id, user_text, response_json, archived)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (turn.turn_id, *owner, body.conversation_id, body.knowledge_base_id, body.client_request_id, body.text,
+            (turn.turn_id, *owner, body.conversation_id, body.knowledge_base_id, body.client_request_id, user_text,
              turn.model_dump_json(), archived),
+        )
+        bind_attachments_to_turn(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            conversation_id=body.conversation_id,
+            turn_id=turn.turn_id,
+            attachment_ids=body.attachment_ids,
         )
         record_audit(connection, org_id=actor.org_id, user_id=actor.user_id, action="recommendation_generated",
                      request_id=request.state.request_id, object_id=turn.turn_id)
@@ -305,11 +426,25 @@ def conversation_history(conversation_id: Identifier, request: Request, actor: A
             ).fetchall()
         allowed_bases = accessible_base_ids(connection, actor)
         visible = {_key(doc) for doc in published_documents(connection, actor.org_id, allowed_bases=allowed_bases)}
+        page_rows = list(reversed(rows[:CONVERSATION_PAGE_SIZE]))
+        attachments_by_turn = load_attachments_by_turn(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            turn_ids=[row["turn_id"] for row in page_rows],
+        )
     turns = []
-    for row in reversed(rows[:CONVERSATION_PAGE_SIZE]):
+    for row in page_rows:
         reply = RecommendationTurn.model_validate_json(row["response_json"])
-        turns.append(ConversationTurn(turn_id=row["turn_id"], text=row["user_text"],
-                                      reply=reply if _sources(reply) <= visible else None))
+        turn_attachments = attachments_by_turn.get(row["turn_id"], ())
+        if reply.attachments != turn_attachments:
+            reply = reply.model_copy(update={"attachments": turn_attachments})
+        turns.append(ConversationTurn(
+            turn_id=row["turn_id"],
+            text=row["user_text"],
+            reply=reply if _sources(reply) <= visible else None,
+            attachments=turn_attachments,
+        ))
     return ConversationHistory(
         conversation_id=conversation_id, knowledge_base_id=base_id, turns=turns,
         before=turns[0].turn_id if len(rows) > CONVERSATION_PAGE_SIZE else None,
@@ -350,6 +485,13 @@ def delete_conversation(conversation_id: Identifier, request: Request, actor: Ac
         connection.execute(
             """DELETE FROM rag_recommendation_turns
             WHERE org_id=? AND user_id=? AND conversation_id=? AND archived=0""", scope,
+        )
+        cleanup_conversation_attachments(
+            connection,
+            request.app.state.object_store,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            conversation_id=conversation_id,
         )
         record_audit(connection, org_id=actor.org_id, user_id=actor.user_id, action="conversation_deleted",
                      request_id=request.state.request_id, object_id=conversation_id)

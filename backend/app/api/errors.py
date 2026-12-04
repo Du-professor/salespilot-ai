@@ -8,15 +8,27 @@ from app.contracts import ApiError
 
 
 class ApiProblem(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.headers = dict(headers) if headers else {}
 
 
 def _problem_response(request: Request, problem: ApiProblem) -> JSONResponse:
     payload = ApiError(code=problem.code, message=str(problem), request_id=request.state.request_id)
-    return JSONResponse(payload.model_dump(), status_code=problem.status)
+    return JSONResponse(
+        payload.model_dump(),
+        status_code=problem.status,
+        headers=problem.headers or None,
+    )
 
 
 def install_api_errors(app: FastAPI) -> None:

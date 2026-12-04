@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, PositiveInt, SecretStr
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt, SecretStr
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE = PROJECT_DIR / ".salespilot" / "demo.sqlite3"
@@ -46,6 +46,17 @@ class Settings(BaseModel):
     s3_secret_key: SecretStr | None = None
     model_config_key: SecretStr | None = None
     model_allowed_base_urls: tuple[str, ...] = ()
+    login_window_seconds: PositiveInt = 300
+    login_sales_max_attempts: PositiveInt = 5
+    login_sales_lock_seconds: PositiveInt = 300
+    login_admin_max_attempts: PositiveInt = 3
+    login_admin_lock_seconds: PositiveInt = 900
+    login_ip_max_attempts: PositiveInt = 20
+    login_ip_lock_seconds: PositiveInt = 600
+    login_captcha_threshold: NonNegativeInt = 2
+    login_ip_captcha_threshold: NonNegativeInt = 6
+    login_captcha_ttl_seconds: PositiveInt = 180
+    trust_proxy_headers: bool = False
 
     @classmethod
     def from_environment(cls) -> Self:
@@ -92,4 +103,15 @@ class Settings(BaseModel):
                 url.strip() for url in os.getenv("SALESPILOT_MODEL_ALLOWED_BASE_URLS", "").split(",")
                 if url.strip()
             ),
+            login_window_seconds=int(os.getenv("SALESPILOT_LOGIN_WINDOW_SECONDS", "300")),
+            login_sales_max_attempts=int(os.getenv("SALESPILOT_LOGIN_SALES_MAX_ATTEMPTS", "5")),
+            login_sales_lock_seconds=int(os.getenv("SALESPILOT_LOGIN_SALES_LOCK_SECONDS", "300")),
+            login_admin_max_attempts=int(os.getenv("SALESPILOT_LOGIN_ADMIN_MAX_ATTEMPTS", "3")),
+            login_admin_lock_seconds=int(os.getenv("SALESPILOT_LOGIN_ADMIN_LOCK_SECONDS", "900")),
+            login_ip_max_attempts=int(os.getenv("SALESPILOT_LOGIN_IP_MAX_ATTEMPTS", "20")),
+            login_ip_lock_seconds=int(os.getenv("SALESPILOT_LOGIN_IP_LOCK_SECONDS", "600")),
+            login_captcha_threshold=int(os.getenv("SALESPILOT_LOGIN_CAPTCHA_THRESHOLD", "2")),
+            login_ip_captcha_threshold=int(os.getenv("SALESPILOT_LOGIN_IP_CAPTCHA_THRESHOLD", "6")),
+            login_captcha_ttl_seconds=int(os.getenv("SALESPILOT_LOGIN_CAPTCHA_TTL_SECONDS", "180")),
+            trust_proxy_headers=os.getenv("SALESPILOT_TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes"},
         )

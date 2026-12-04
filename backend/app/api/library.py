@@ -33,9 +33,10 @@ from app.infrastructure.telemetry import (
     RetrievalTelemetrySummary, record_retrieval_event, summarize_retrieval_telemetry,
 )
 from app.infrastructure.uploads import (
-    LIBRARY_DOCX_MAX_EXPANDED_BYTES, LIBRARY_MAX_BYTES, LIBRARY_PPTX_MAX_EXPANDED_BYTES, LibraryFilePayload,
-    stream_multipart_upload, stream_raw_upload, validate_archive, validate_archive_file, validate_pdf_file,
-    validate_text_file,
+    LIBRARY_DOCX_MAX_EXPANDED_BYTES, LIBRARY_MAX_BYTES, LIBRARY_PPTX_MAX_EXPANDED_BYTES,
+    LIBRARY_XLSX_MAX_EXPANDED_BYTES, LibraryFilePayload, stream_multipart_upload, stream_raw_upload, validate_archive,
+    validate_archive_file, validate_json_bytes, validate_json_file, validate_pdf_file, validate_text_bytes,
+    validate_text_file, validate_xls_bytes, validate_xls_file,
 )
 
 _IDENTIFIER_ADAPTER = TypeAdapter(Identifier)
@@ -132,36 +133,61 @@ def _validate_filename(filename: str) -> str:
         raise ApiProblem(422, "invalid_file", "请选择有效的文件名。")
     suffix = Path(cleaned).suffix.lower()
     if suffix not in CONTENT_TYPES:
-        raise ApiProblem(422, "unsupported_document", "支持 TXT、Markdown、PDF、DOCX 和 PPTX。")
+        raise ApiProblem(
+            422,
+            "unsupported_document",
+            "支持 PDF、DOCX、PPTX、Excel（XLSX/XLSM/XLS）、CSV/TSV、TXT、Markdown、HTML、JSON 及 PNG/JPG/WEBP 图片。",
+        )
     return suffix
+
+
+def _check_image_header(suffix: str, header: bytes) -> None:
+    if suffix == ".png" and not header.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ApiProblem(422, "invalid_document", "文件不是有效的 PNG 图片。")
+    if suffix in {".jpg", ".jpeg"} and not header.startswith(b"\xff\xd8\xff"):
+        raise ApiProblem(422, "invalid_document", "文件不是有效的 JPG 图片。")
+    if suffix == ".webp" and not (len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"):
+        raise ApiProblem(422, "invalid_document", "文件不是有效的 WEBP 图片。")
 
 
 def _check_file(file: LibraryFilePayload, payload: bytes) -> None:
     suffix = _validate_filename(file.filename)
     if suffix == ".pdf" and not payload.startswith(b"%PDF-"):
         raise ApiProblem(422, "invalid_document", "文件不是有效的 PDF。")
-    if suffix == ".docx":
+    elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+        _check_image_header(suffix, payload[:16])
+    elif suffix == ".docx":
         validate_archive(payload, "word/document.xml", max_expanded_bytes=LIBRARY_DOCX_MAX_EXPANDED_BYTES)
     elif suffix == ".pptx":
         validate_archive(payload, "ppt/presentation.xml", max_expanded_bytes=LIBRARY_PPTX_MAX_EXPANDED_BYTES)
-    if suffix in {".txt", ".md"}:
-        try:
-            decoded = payload.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            raise ApiProblem(422, "invalid_text_encoding", "请上传 UTF-8 文本。") from None
-        if not decoded.strip():
-            raise ApiProblem(422, "invalid_document_text", "文件没有可检索的文字。")
+    elif suffix in {".xlsx", ".xlsm"}:
+        validate_archive(payload, "xl/workbook.xml", max_expanded_bytes=LIBRARY_XLSX_MAX_EXPANDED_BYTES)
+    elif suffix == ".xls":
+        validate_xls_bytes(payload)
+    elif suffix == ".json":
+        validate_json_bytes(payload)
+    elif suffix in {".txt", ".md", ".markdown", ".csv", ".tsv", ".html", ".htm"}:
+        validate_text_bytes(payload)
 
 
 def _check_file_on_disk(filename: str, path: Path) -> None:
     suffix = _validate_filename(filename)
     if suffix == ".pdf":
         validate_pdf_file(path)
+    elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+        with path.open("rb") as handle:
+            _check_image_header(suffix, handle.read(16))
     elif suffix == ".docx":
         validate_archive_file(path, "word/document.xml", max_expanded_bytes=LIBRARY_DOCX_MAX_EXPANDED_BYTES)
     elif suffix == ".pptx":
         validate_archive_file(path, "ppt/presentation.xml", max_expanded_bytes=LIBRARY_PPTX_MAX_EXPANDED_BYTES)
-    elif suffix in {".txt", ".md"}:
+    elif suffix in {".xlsx", ".xlsm"}:
+        validate_archive_file(path, "xl/workbook.xml", max_expanded_bytes=LIBRARY_XLSX_MAX_EXPANDED_BYTES)
+    elif suffix == ".xls":
+        validate_xls_file(path)
+    elif suffix == ".json":
+        validate_json_file(path)
+    elif suffix in {".txt", ".md", ".markdown", ".csv", ".tsv", ".html", ".htm"}:
         validate_text_file(path)
 
 
@@ -749,6 +775,7 @@ def _publish_target(app_state, actor, row):
             "index_version": "legacy",
             "embedding_model_id": scope["embedding_model_id"],
             "embedding_model_revision": scope["embedding_model_revision"],
+            "vision_model_config_id": scope.get("vision_model_config_id"),
         })
         return target, None, scope
     if not isinstance(engine, RagIndexManager):
@@ -768,6 +795,7 @@ def _publish_target(app_state, actor, row):
         "embedding_model_id": descriptor.embedding_model_id,
         "embedding_model_revision": descriptor.embedding_model_revision,
         "dimensions": descriptor.dimensions,
+        "vision_model_config_id": scope.get("vision_model_config_id"),
     })
     return target, descriptor, scope
 

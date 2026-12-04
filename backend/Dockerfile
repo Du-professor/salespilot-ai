@@ -1,5 +1,7 @@
 FROM python:3.12-slim
 
+ARG PIP_INDEX_URL=
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
@@ -10,8 +12,13 @@ COPY pyproject.toml ./
 COPY app ./app
 COPY entrypoint.sh ./entrypoint.sh
 
-RUN pip install --upgrade pip \
-    && pip install ".[rag,enterprise]" \
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+      pip install --upgrade pip -i "$PIP_INDEX_URL" \
+      && pip install ".[rag,enterprise]" -i "$PIP_INDEX_URL"; \
+    else \
+      pip install --upgrade pip \
+      && pip install ".[rag,enterprise]"; \
+    fi \
     && sed -i 's/\r$//' /srv/salespilot/entrypoint.sh \
     && chmod +x /srv/salespilot/entrypoint.sh
 

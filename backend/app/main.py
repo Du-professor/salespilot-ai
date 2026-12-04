@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api import (
-    index_admin, knowledge_bases, library, model_configs, recommendations, session,
+    accounts, index_admin, knowledge_bases, library, model_configs, recommendations, session, training,
 )
 from app.api.errors import install_api_errors
 from app.auth.oidc import OidcVerifier
@@ -114,12 +114,12 @@ def create_app(
     app.state.settings = settings
     install_api_errors(app)
     for router in (
-        session.router, library.router, knowledge_bases.router, index_admin.router,
-        recommendations.router, model_configs.router,
+        session.router, accounts.router, library.router, knowledge_bases.router, index_admin.router,
+        recommendations.router, model_configs.router, training.router,
     ):
         app.include_router(
             router, prefix="/api/v1",
-            responses={code: {"model": ApiError} for code in (401, 403, 404, 409, 422)},
+            responses={code: {"model": ApiError} for code in (400, 401, 403, 404, 409, 422, 429)},
         )
 
     @app.get("/healthz", response_model=HealthStatus)
