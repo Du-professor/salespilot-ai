@@ -1,4 +1,6 @@
-import { ApiError, jsonRequest, post, request, type UploadedFile } from "./salespilot";
+import { ApiError, jsonRequest, post, request, type DocumentAccessLevel, type UploadedFile } from "./salespilot";
+
+export type FolderAccessPolicy = "inherit" | "restricted";
 
 export interface DocumentVersionKey {
   document_id: string;
@@ -11,12 +13,16 @@ export interface LibraryDocument extends DocumentVersionKey {
   uploaded_at: string;
   status: "draft" | "published" | "withdrawn" | "deleting";
   index_status: "pending" | "ready";
+  access_level?: DocumentAccessLevel;
+  allowed_roles?: string[];
 }
 
 export interface LibraryFolder {
   folder_id: string;
   parent_id: string | null;
   name: string;
+  access_policy?: FolderAccessPolicy;
+  allowed_roles?: string[];
 }
 
 export interface LibraryEntry extends LibraryDocument {
@@ -194,6 +200,8 @@ interface Citation extends ManualAttachment {
   page: number | null;
   section: string | null;
   excerpt: string;
+  knowledge_base_id?: string | null;
+  knowledge_base_name?: string | null;
 }
 
 export interface ChatAttachmentSummary {
@@ -212,12 +220,26 @@ export interface SpeechTranscription {
   provider: string;
 }
 
+export interface InvokedSkillSummary {
+  skill_id: string;
+  slug: string;
+  command: string;
+  version: number;
+  name_zh: string;
+  name_en: string;
+  output_format: "markdown" | "table" | "checklist";
+  mcp_tools_called: string[];
+}
+
 export interface TurnInput {
   conversation_id: string;
   client_request_id: string;
   text: string;
   knowledge_base_id?: string;
+  knowledge_base_ids?: string[];
   attachment_ids?: string[];
+  skill_id?: string;
+  locale?: "zh-CN" | "en-US";
 }
 
 export interface RecommendationTurn {
@@ -231,6 +253,8 @@ export interface RecommendationTurn {
   manuals: ManualAttachment[];
   attachments?: ChatAttachmentSummary[];
   has_report: boolean;
+  knowledge_base_ids?: string[];
+  invoked_skill?: InvokedSkillSummary | null;
 }
 
 export interface HistoryEntry {
@@ -265,6 +289,7 @@ interface ConversationList {
 interface ConversationHistory {
   conversation_id: string;
   knowledge_base_id?: string;
+  knowledge_base_ids?: string[];
   turns: ConversationTurn[];
   before: string | null;
 }
@@ -381,6 +406,18 @@ export const ragWorkspace = {
     return (await request("/library/folders", post({
       name, parent_id: parentId, knowledge_base_id: knowledgeBaseId,
     }))).json();
+  },
+  async updateFolderAcl(
+    folderId: string,
+    body: { access_policy: FolderAccessPolicy; allowed_roles: string[] },
+  ): Promise<LibraryFolder> {
+    return (await request(`/library/folders/${encodeURIComponent(folderId)}/acl`, jsonRequest(body, "PUT"))).json();
+  },
+  async updateDocumentAcl(
+    documentId: string,
+    body: { access_level: DocumentAccessLevel; allowed_roles: string[] },
+  ): Promise<{ document_id: string; access_level: DocumentAccessLevel; allowed_roles: string[]; updated_at: string }> {
+    return (await request(`/library/documents/${encodeURIComponent(documentId)}/acl`, jsonRequest(body, "PUT"))).json();
   },
   async moveDocument(documentId: string, folderId: string | null): Promise<void> {
     await request("/library/documents/" + encodeURIComponent(documentId) + "/location",

@@ -4,6 +4,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from app.settings import load_dotenv_defaults
+
 PROJECT_DIR = Path(__file__).resolve().parents[3]
 DEFAULT_INDEX_PATH = PROJECT_DIR / ".salespilot" / "rag-index.sqlite3"
 DEFAULT_MODELS_DIR = PROJECT_DIR / ".salespilot" / "models"
@@ -13,8 +15,12 @@ class RagSettings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     index_path: Path = DEFAULT_INDEX_PATH
-    store_backend: Literal["sqlite", "postgres"] = "sqlite"
+    store_backend: Literal["sqlite", "postgres", "qdrant"] = "sqlite"
     postgres_dsn: SecretStr | None = None
+    qdrant_url: str | None = None
+    qdrant_api_key: SecretStr | None = None
+    qdrant_path: Path | None = None
+    qdrant_collection_prefix: str = "salespilot_chunks"
     embedding_provider: Literal["hash", "openai", "local"] = "hash"
     embedding_model: str = "text-embedding-3-small"
     embedding_model_id: str = "workspace-default"
@@ -37,38 +43,51 @@ class RagSettings(BaseModel):
     rerank_api_key: SecretStr | None = None
 
     @classmethod
-    def from_environment(cls) -> Self:
-        timeout = float(os.getenv("SALESPILOT_RAG_TIMEOUT_SECONDS", "20"))
-        retries = int(os.getenv("SALESPILOT_RAG_MAX_RETRIES", "2"))
-        top_k = int(os.getenv("SALESPILOT_RAG_TOP_K", "8"))
-        artifacts = os.getenv("SALESPILOT_DOCLING_ARTIFACTS") or None
-        models_dir = os.getenv("SALESPILOT_RAG_MODELS_DIR") or str(DEFAULT_MODELS_DIR)
-        raw_dimensions = os.getenv("SALESPILOT_RAG_EMBEDDING_DIMENSIONS")
+    def from_environment(cls, env_file: Path | None = None) -> Self:
+        dotenv = load_dotenv_defaults(env_file)
+
+        def get_env(name: str, default: str | None = None) -> str | None:
+            if name in os.environ:
+                return os.environ[name]
+            if name in dotenv:
+                return dotenv[name]
+            return default
+
+        timeout = float(get_env("SALESPILOT_RAG_TIMEOUT_SECONDS", "20") or "20")
+        retries = int(get_env("SALESPILOT_RAG_MAX_RETRIES", "2") or "2")
+        top_k = int(get_env("SALESPILOT_RAG_TOP_K", "8") or "8")
+        artifacts = get_env("SALESPILOT_DOCLING_ARTIFACTS") or None
+        models_dir = get_env("SALESPILOT_RAG_MODELS_DIR") or str(DEFAULT_MODELS_DIR)
+        raw_dimensions = get_env("SALESPILOT_RAG_EMBEDDING_DIMENSIONS")
         extra: dict[str, int] = {}
         if raw_dimensions:
             extra["embedding_dimensions"] = int(raw_dimensions)
         return cls(
-            index_path=os.getenv("SALESPILOT_RAG_INDEX_PATH", str(DEFAULT_INDEX_PATH)),
-            store_backend=os.getenv("SALESPILOT_RAG_STORE_BACKEND", "sqlite"),
-            postgres_dsn=os.getenv("SALESPILOT_POSTGRES_DSN") or None,
-            embedding_provider=os.getenv("SALESPILOT_RAG_EMBEDDING_PROVIDER", "hash"),
-            embedding_model=os.getenv("SALESPILOT_RAG_EMBEDDING_MODEL", "text-embedding-3-small"),
-            embedding_model_id=os.getenv("SALESPILOT_RAG_EMBEDDING_MODEL_ID", "workspace-default"),
+            index_path=get_env("SALESPILOT_RAG_INDEX_PATH") or str(DEFAULT_INDEX_PATH),
+            store_backend=get_env("SALESPILOT_RAG_STORE_BACKEND", "sqlite"),
+            postgres_dsn=get_env("SALESPILOT_POSTGRES_DSN") or None,
+            qdrant_url=get_env("SALESPILOT_QDRANT_URL") or None,
+            qdrant_api_key=get_env("SALESPILOT_QDRANT_API_KEY") or None,
+            qdrant_path=Path(get_env("SALESPILOT_QDRANT_PATH")) if get_env("SALESPILOT_QDRANT_PATH") else None,
+            qdrant_collection_prefix=get_env("SALESPILOT_QDRANT_COLLECTION_PREFIX", "salespilot_chunks"),
+            embedding_provider=get_env("SALESPILOT_RAG_EMBEDDING_PROVIDER", "hash"),
+            embedding_model=get_env("SALESPILOT_RAG_EMBEDDING_MODEL", "text-embedding-3-small"),
+            embedding_model_id=get_env("SALESPILOT_RAG_EMBEDDING_MODEL_ID", "workspace-default"),
             models_dir=Path(models_dir),
-            embedding_device=os.getenv("SALESPILOT_RAG_EMBEDDING_DEVICE", "cpu"),
-            embedding_base_url=os.getenv("SALESPILOT_RAG_EMBEDDING_BASE_URL") or None,
-            embedding_api_key=os.getenv("SALESPILOT_RAG_EMBEDDING_API_KEY") or None,
-            chat_provider=os.getenv("SALESPILOT_RAG_CHAT_PROVIDER", "template"),
-            chat_model=os.getenv("SALESPILOT_RAG_CHAT_MODEL", "gpt-4o-mini"),
-            chat_base_url=os.getenv("SALESPILOT_RAG_CHAT_BASE_URL") or None,
-            chat_api_key=os.getenv("SALESPILOT_RAG_CHAT_API_KEY") or None,
+            embedding_device=get_env("SALESPILOT_RAG_EMBEDDING_DEVICE", "cpu"),
+            embedding_base_url=get_env("SALESPILOT_RAG_EMBEDDING_BASE_URL") or None,
+            embedding_api_key=get_env("SALESPILOT_RAG_EMBEDDING_API_KEY") or None,
+            chat_provider=get_env("SALESPILOT_RAG_CHAT_PROVIDER", "template"),
+            chat_model=get_env("SALESPILOT_RAG_CHAT_MODEL", "gpt-4o-mini"),
+            chat_base_url=get_env("SALESPILOT_RAG_CHAT_BASE_URL") or None,
+            chat_api_key=get_env("SALESPILOT_RAG_CHAT_API_KEY") or None,
             timeout_seconds=timeout,
             max_retries=retries,
             top_k=top_k,
             docling_artifacts=Path(artifacts) if artifacts else None,
-            retrieval_strategy=os.getenv("SALESPILOT_RAG_RETRIEVAL_STRATEGY", "hybrid"),
-            rerank_model=os.getenv("SALESPILOT_RAG_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
-            rerank_base_url=os.getenv("SALESPILOT_RAG_RERANK_BASE_URL") or None,
-            rerank_api_key=os.getenv("SALESPILOT_RAG_RERANK_API_KEY") or None,
+            retrieval_strategy=get_env("SALESPILOT_RAG_RETRIEVAL_STRATEGY", "hybrid"),
+            rerank_model=get_env("SALESPILOT_RAG_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
+            rerank_base_url=get_env("SALESPILOT_RAG_RERANK_BASE_URL") or None,
+            rerank_api_key=get_env("SALESPILOT_RAG_RERANK_API_KEY") or None,
             **extra,
         )

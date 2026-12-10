@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import time
 from typing import Protocol
 
@@ -86,13 +87,17 @@ class OpenAICompatibleChat:
         raise last_error
 
     def compose(self, *, system: str, user: str) -> str:
-        return self._request({
+        raw = self._request({
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         })
+        cleaned = strip_reasoning_and_fence(raw)
+        if not cleaned:
+            raise ChatServiceError("invalid_model_output", "模型服务未返回有效文本输出。")
+        return cleaned
 
     def compose_draft(self, *, system: str, user: str, evidence: list[dict]) -> ModelDraftPayload:
         evidence_json = json.dumps(
@@ -114,8 +119,7 @@ class OpenAICompatibleChat:
                 {"role": "user", "content": instruction},
             ],
         })
-        if content.startswith("```"):
-            content = re_fence(content)
+        content = extract_json_object_text(content)
         try:
             payload = json.loads(content)
             return ModelDraftPayload.model_validate(payload)
@@ -153,9 +157,14 @@ class OpenAICompatibleChat:
                 },
             ],
         })
-        if content.startswith("```"):
-            content = re_fence(content)
-        return content.strip()
+        cleaned = strip_reasoning_and_fence(content)
+        if not cleaned:
+            raise ChatServiceError("invalid_model_output", "模型服务未返回有效文本输出。")
+        return cleaned
+
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think>", re.IGNORECASE)
+_CODE_FENCE_BODY_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
 def re_fence(content: str) -> str:
@@ -165,6 +174,32 @@ def re_fence(content: str) -> str:
     if lines and lines[-1].strip() == "```":
         lines = lines[:-1]
     return "\n".join(lines).strip()
+
+
+def strip_reasoning_and_fence(content: str) -> str:
+    """移除推理模型的 <think> 思考段与首尾 Markdown 代码块围栏。"""
+    cleaned = _THINK_BLOCK_RE.sub("", content).strip()
+    if cleaned.lower().startswith("<think"):
+        return ""
+    if cleaned.startswith("```"):
+        cleaned = re_fence(cleaned)
+    return cleaned.strip()
+
+
+def extract_json_object_text(content: str) -> str:
+    """从带有思考标签、说明文字或代码块包裹的响应中提取 JSON 对象文本。"""
+    cleaned = strip_reasoning_and_fence(content)
+    if not cleaned:
+        return ""
+    fence_match = _CODE_FENCE_BODY_RE.search(cleaned)
+    if fence_match is not None:
+        cleaned = fence_match.group(1).strip()
+    if not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return cleaned[start : end + 1].strip()
+    return cleaned
 
 
 def build_chat(settings: RagSettings) -> ChatModel | None:

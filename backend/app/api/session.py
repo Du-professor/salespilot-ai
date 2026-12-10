@@ -16,8 +16,8 @@ from app.auth.login_guard import (
 )
 from app.auth.oidc import OidcTokenError
 from app.auth.sessions import (
-    COOKIE_NAME, COOKIE_PATH, USERNAME_PATTERN, PortalAccessDeniedError, Principal,
-    find_principal, sign_in, sign_out, upsert_oidc_account,
+    AccountDisabledError, COOKIE_NAME, COOKIE_PATH, USERNAME_PATTERN, PortalAccessDeniedError, Principal,
+    enrich_principal_with_sales_roles, find_principal, sign_in, sign_out, upsert_oidc_account,
 )
 from app.contracts.common import ContractModel
 
@@ -71,6 +71,9 @@ class SessionUser(ContractModel):
     role: str
     can_manage_workspace: bool
     groups: tuple[str, ...] = ()
+    sales_roles: tuple[str, ...] = ()
+    permissions: tuple[str, ...] = ()
+    max_access_level: str = "standard"
     auth_source: str = "session"
 
 
@@ -86,6 +89,9 @@ def _session_user(actor: Principal) -> SessionUser:
         org_id=actor.org_id, user_id=actor.user_id, username=actor.username, role=actor.role,
         can_manage_workspace=actor.allows("workspace:manage"),
         groups=actor.groups,
+        sales_roles=actor.sales_roles,
+        permissions=actor.effective_permissions(),
+        max_access_level="confidential" if actor.allows("workspace:manage") else actor.max_access_level,
         auth_source=actor.auth_source,
     )
 
@@ -108,7 +114,8 @@ def require_principal(request: Request) -> Principal:
         except OidcTokenError:
             raise ApiProblem(401, "invalid_oidc_token", "OIDC 访问令牌无效或已过期。") from None
         upsert_oidc_account(request.app.state.database, actor)
-        return actor
+        with request.app.state.database.connect() as connection:
+            return enrich_principal_with_sales_roles(connection, actor)
     token = request.cookies.get(COOKIE_NAME)
     actor = find_principal(request.app.state.database, token) if token else None
     if actor is None:
@@ -210,6 +217,8 @@ def create_session(body: LoginRequest, request: Request, response: Response) -> 
             settings.session_seconds, request.cookies.get(COOKIE_NAME), request.state.request_id,
             portal=body.portal,
         )
+    except AccountDisabledError as exc:
+        raise ApiProblem(403, "account_disabled", str(exc)) from None
     except PortalAccessDeniedError as exc:
         outcome = record_login_failure(
             database,

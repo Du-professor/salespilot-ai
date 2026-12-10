@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import time
 from contextlib import contextmanager
@@ -15,13 +16,19 @@ from app.api.knowledge_bases import (
     DEFAULT_BASE_ID, index_scope, record_index_activation, require_base, set_base_index_state,
 )
 from app.api.session import check_origin, require_permission, require_principal
+from app.auth.kb_guard import (
+    build_org_enforcer, can_access_document_id, can_access_folder, normalize_access_level,
+    parse_roles_json, require_document_access, sync_org_casbin_rules,
+)
 from app.auth.sessions import Principal
 from app.contracts import ApiError
 from app.contracts.common import ContractModel, Identifier, Text
 from app.contracts.rag_workspace import (
-    DocumentVersionKey, LibraryDocument, RagChunkReader, RagContext, RagDiagnostics, RagDocumentError,
-    RagIndexConflict, RagIndexManager, RagIndexRemover, RagModelInvalid, RagModelUnavailable, RagUnavailable,
+    DocumentAccessLevel, DocumentVersionKey, FolderAccessPolicy, LibraryDocument, RagChunkReader, RagContext,
+    RagDiagnostics, RagDocumentError, RagIndexConflict, RagIndexManager, RagIndexRemover, RagModelInvalid,
+    RagModelUnavailable, RagUnavailable,
 )
+from app.contracts.skills import RoleKey
 from app.infrastructure.library import (
     CONTENT_TYPES, METADATA, LibraryIndexBusy, document_view, download_response, library_index_write,
     published_documents, streaming_download_response,
@@ -71,6 +78,25 @@ class FolderCreate(FolderFields):
 
 class LibraryFolder(FolderFields):
     folder_id: Identifier
+    access_policy: FolderAccessPolicy = "inherit"
+    allowed_roles: tuple[str, ...] = ()
+
+
+class FolderAclUpdate(ContractModel):
+    access_policy: FolderAccessPolicy = "inherit"
+    allowed_roles: tuple[RoleKey, ...] = Field(default=(), max_length=32)
+
+
+class DocumentAclUpdate(ContractModel):
+    access_level: DocumentAccessLevel = "standard"
+    allowed_roles: tuple[RoleKey, ...] = Field(default=(), max_length=32)
+
+
+class DocumentAclView(ContractModel):
+    document_id: Identifier
+    access_level: DocumentAccessLevel = "standard"
+    allowed_roles: tuple[str, ...] = ()
+    updated_at: str
 
 
 class LibraryEntry(LibraryDocument):
@@ -237,19 +263,61 @@ def index_write(database, *, scope: tuple[str, str] | None = None):
 def _visible_documents(
     connection, actor: Principal, document_id: str | None = None, *, base_id: str | None = None,
 ):
+    doc_cols = ", ".join(f"doc.{col.strip()}" for col in METADATA.split(","))
     return connection.execute(
-        f"""SELECT {METADATA}, (
+        f"""SELECT {doc_cols},
+            (
                 SELECT folder_id FROM library_document_locations AS location
                 WHERE location.org_id=doc.org_id AND location.document_id=doc.document_id
-            ) AS folder_id, EXISTS (
+            ) AS folder_id,
+            EXISTS (
                 SELECT 1 FROM library_deleted_versions AS removed
                 WHERE removed.org_id=doc.org_id AND removed.document_id=doc.document_id AND removed.version=doc.version
-            ) AS deleting FROM library_document_versions AS doc
-            WHERE org_id=? AND (status='published' OR ?) AND (? IS NULL OR document_id=?)
-                AND (? IS NULL OR knowledge_base_id=?)
-            ORDER BY uploaded_at DESC, document_id, version""",
+            ) AS deleting,
+            coalesce(acl.access_level, 'standard') AS access_level,
+            coalesce(acl.allowed_roles_json, '[]') AS allowed_roles_json
+            FROM library_document_versions AS doc
+            LEFT JOIN library_document_acl AS acl
+                ON acl.org_id=doc.org_id AND acl.document_id=doc.document_id
+            WHERE doc.org_id=? AND (doc.status='published' OR ?) AND (? IS NULL OR doc.document_id=?)
+                AND (? IS NULL OR doc.knowledge_base_id=?)
+            ORDER BY doc.uploaded_at DESC, doc.document_id, doc.version""",
         (actor.org_id, actor.allows("workspace:manage"), document_id, document_id, base_id, base_id),
     )
+
+
+def _validate_org_roles(connection, org_id: str, role_keys: tuple[str, ...]) -> tuple[str, ...]:
+    deduped = tuple(dict.fromkeys(role_keys))
+    if not deduped:
+        return ()
+    rows = connection.execute(
+        "SELECT role_key FROM sales_roles WHERE org_id = ?",
+        (org_id,),
+    ).fetchall()
+    known = {row["role_key"] for row in rows}
+    unknown = [rk for rk in deduped if rk not in known]
+    if unknown:
+        raise ApiProblem(422, "unknown_sales_role", f"找不到指定销售角色：{', '.join(unknown)}")
+    return deduped
+
+
+def _filter_accessible_doc_rows(connection, actor: Principal, rows: list) -> list:
+    if actor.allows("workspace:manage"):
+        return rows
+    enforcer = build_org_enforcer(connection, actor.org_id, actor=actor)
+    visible_rows = []
+    for row in rows:
+        if can_access_document_id(
+            connection,
+            actor,
+            row["document_id"],
+            enforcer=enforcer,
+            doc_folder_id=row["folder_id"],
+            doc_access_level=row["access_level"],
+            doc_allowed_roles=parse_roles_json(row["allowed_roles_json"]),
+        ):
+            visible_rows.append(row)
+    return visible_rows
 
 
 @router.get("/documents", response_model=list[LibraryDocument])
@@ -257,7 +325,8 @@ def list_library(request: Request, actor: Actor, knowledge_base_id: Identifier =
     require_permission(actor, "catalog:read")
     with request.app.state.database.connect() as connection:
         require_base(connection, actor, knowledge_base_id)
-        return [document_view(row) for row in _visible_documents(connection, actor, base_id=knowledge_base_id)]
+        rows = list(_visible_documents(connection, actor, base_id=knowledge_base_id))
+        return [document_view(row) for row in _filter_accessible_doc_rows(connection, actor, rows)]
 
 
 @router.get("/browser", response_model=LibraryBrowser)
@@ -266,29 +335,39 @@ def browse_library(request: Request, actor: Actor, knowledge_base_id: Identifier
     with request.app.state.database.connect() as connection:
         connection.execute("BEGIN")
         require_base(connection, actor, knowledge_base_id)
+        raw_rows = list(_visible_documents(connection, actor, base_id=knowledge_base_id))
+        filtered_rows = _filter_accessible_doc_rows(connection, actor, raw_rows)
         documents = [
             LibraryEntry(**document_view(row).model_dump(), folder_id=row["folder_id"])
-            for row in _visible_documents(connection, actor, base_id=knowledge_base_id)
+            for row in filtered_rows
         ]
         folders = {
-            row["folder_id"]: LibraryFolder(**dict(row))
+            row["folder_id"]: LibraryFolder(
+                folder_id=row["folder_id"],
+                parent_id=row["parent_id"],
+                name=row["name"],
+                access_policy="restricted" if row["access_policy"] == "restricted" else "inherit",
+                allowed_roles=parse_roles_json(row["allowed_roles_json"]),
+            )
             for row in connection.execute(
-                """SELECT folder_id, parent_id, name FROM library_folders
+                """SELECT folder_id, parent_id, name, access_policy, allowed_roles_json FROM library_folders
                 WHERE org_id=? AND knowledge_base_id=? ORDER BY name_key, folder_id""",
                 (actor.org_id, knowledge_base_id),
             )
         }
-    if actor.allows("workspace:manage"):
-        return LibraryBrowser(folders=list(folders.values()), documents=documents)
-    visible: set[str] = set()
-    for document in documents:
-        folder_id = document.folder_id
-        while folder_id is not None and folder_id in folders and folder_id not in visible:
-            visible.add(folder_id)
-            folder_id = folders[folder_id].parent_id
-    return LibraryBrowser(
-        folders=[folder for key, folder in folders.items() if key in visible], documents=documents,
-    )
+        if actor.allows("workspace:manage"):
+            return LibraryBrowser(folders=list(folders.values()), documents=documents)
+        enforcer = build_org_enforcer(connection, actor.org_id, actor=actor)
+        visible: set[str] = set()
+        for document in documents:
+            folder_id = document.folder_id
+            while folder_id is not None and folder_id in folders and folder_id not in visible:
+                if can_access_folder(connection, actor, folder_id, enforcer=enforcer):
+                    visible.add(folder_id)
+                folder_id = folders[folder_id].parent_id
+        return LibraryBrowser(
+            folders=[folder for key, folder in folders.items() if key in visible], documents=documents,
+        )
 
 
 @router.get("/documents/{document_id}/versions", response_model=list[LibraryDocument])
@@ -298,6 +377,7 @@ def list_document_versions(document_id: Identifier, request: Request, actor: Act
         rows = list(_visible_documents(connection, actor, document_id))
         if rows:
             require_base(connection, actor, rows[0]["knowledge_base_id"])
+            rows = _filter_accessible_doc_rows(connection, actor, rows)
         versions = [document_view(row) for row in rows]
     if not versions:
         raise ApiProblem(404, "document_not_found", "找不到可访问的资料版本。")
@@ -340,6 +420,7 @@ def inspect_chunks(
     with database.connect() as connection:
         row = _document_row(connection, key)
         require_base(connection, actor, row["knowledge_base_id"])
+        require_document_access(connection, actor, document_id)
         if row["status"] != "published":
             if not actor.allows("workspace:manage"):
                 raise ApiProblem(404, "document_not_found", "找不到可访问的资料版本。")
@@ -470,6 +551,88 @@ def create_folder(body: FolderCreate, request: Request, actor: Actor):
         record_audit(connection, org_id=actor.org_id, user_id=actor.user_id, action="library_folder_created",
                      request_id=request.state.request_id, object_id=folder.folder_id)
     return folder
+
+
+@router.put("/folders/{folder_id}/acl", response_model=LibraryFolder, dependencies=[Depends(check_origin)])
+def update_folder_acl(
+    folder_id: Identifier, body: FolderAclUpdate, request: Request, actor: Actor,
+) -> LibraryFolder:
+    """设置知识库文件夹权限（继承知识库或仅限指定销售角色访问，目录子树自动继承父级限制）。"""
+    require_permission(actor, "workspace:manage")
+    with request.app.state.database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT folder_id, parent_id, name FROM library_folders WHERE org_id=? AND folder_id=?",
+            (actor.org_id, folder_id),
+        ).fetchone()
+        if row is None:
+            raise ApiProblem(404, "library_folder_not_found", "找不到指定的文件夹。")
+        roles = _validate_org_roles(connection, actor.org_id, body.allowed_roles) if body.access_policy == "restricted" else ()
+        connection.execute(
+            """UPDATE library_folders SET access_policy=?, allowed_roles_json=?
+            WHERE org_id=? AND folder_id=?""",
+            (body.access_policy, json.dumps(list(roles)), actor.org_id, folder_id),
+        )
+        sync_org_casbin_rules(connection, actor.org_id)
+        record_audit(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            action="library_folder_acl_updated",
+            object_id=folder_id,
+            request_id=request.state.request_id,
+            versions_json=json.dumps({"access_policy": body.access_policy, "allowed_roles": list(roles)}),
+        )
+    return LibraryFolder(
+        folder_id=row["folder_id"],
+        parent_id=row["parent_id"],
+        name=row["name"],
+        access_policy=body.access_policy,
+        allowed_roles=roles,
+    )
+
+
+@router.put("/documents/{document_id}/acl", response_model=DocumentAclView, dependencies=[Depends(check_origin)])
+def update_document_acl(
+    document_id: Identifier, body: DocumentAclUpdate, request: Request, actor: Actor,
+) -> DocumentAclView:
+    """设置单文档的密级标签与可选专属销售角色白名单（跨文档版本生效）。"""
+    require_permission(actor, "workspace:manage")
+    now_iso = datetime.now(UTC).isoformat()
+    with request.app.state.database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        exists = connection.execute(
+            "SELECT 1 FROM library_document_versions WHERE org_id=? AND document_id=? LIMIT 1",
+            (actor.org_id, document_id),
+        ).fetchone()
+        if exists is None:
+            raise ApiProblem(404, "document_not_found", "找不到指定的文档。")
+        roles = _validate_org_roles(connection, actor.org_id, body.allowed_roles)
+        connection.execute(
+            """INSERT INTO library_document_acl (org_id, document_id, access_level, allowed_roles_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (org_id, document_id) DO UPDATE SET
+                access_level=excluded.access_level,
+                allowed_roles_json=excluded.allowed_roles_json,
+                updated_at=excluded.updated_at""",
+            (actor.org_id, document_id, body.access_level, json.dumps(list(roles)), now_iso),
+        )
+        sync_org_casbin_rules(connection, actor.org_id)
+        record_audit(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            action="library_document_acl_updated",
+            object_id=document_id,
+            request_id=request.state.request_id,
+            versions_json=json.dumps({"access_level": body.access_level, "allowed_roles": list(roles)}),
+        )
+    return DocumentAclView(
+        document_id=document_id,
+        access_level=body.access_level,
+        allowed_roles=roles,
+        updated_at=now_iso,
+    )
 
 
 @router.patch("/documents/{document_id}/location", status_code=204, dependencies=[Depends(check_origin)])
@@ -927,6 +1090,16 @@ def _delete_document_record(
         )""",
         (org_id, document_id),
     )
+    connection.execute(
+        """DELETE FROM library_document_acl
+        WHERE org_id=? AND document_id=? AND NOT EXISTS (
+            SELECT 1 FROM library_document_versions AS doc
+            WHERE doc.org_id=library_document_acl.org_id
+              AND doc.document_id=library_document_acl.document_id
+        )""",
+        (org_id, document_id),
+    )
+    sync_org_casbin_rules(connection, org_id)
     record_audit(connection, org_id=org_id, user_id=actor.user_id, action="library_deleted",
                  request_id=request.state.request_id, object_id=document_id)
     if storage_uri:
@@ -947,9 +1120,11 @@ def _gc_object(app_state, storage_uri: str | None) -> None:
 @router.get("/documents/{document_id}/{version}/file")
 def get_library_file(document_id: Identifier, version: Identifier, request: Request, actor: Actor):
     require_permission(actor, "catalog:read")
+    require_permission(actor, "manual:download")
     with request.app.state.database.connect() as connection:
         row = _document_row(connection, (actor.org_id, document_id, version), include_content=True)
         require_base(connection, actor, row["knowledge_base_id"])
+        require_document_access(connection, actor, document_id)
     if row["status"] != "published" and not (row["status"] == "draft" and actor.allows("workspace:manage")):
         raise ApiProblem(404, "document_not_found", "找不到可访问的资料版本。")
     storage_uri = row["storage_uri"]

@@ -34,7 +34,12 @@ PROVIDERS = (
     ModelProvider(provider="glm", label="智谱 GLM", base_urls=("https://open.bigmodel.cn/api/paas/v4",), requires_key=True),
     ModelProvider(provider="openai", label="OpenAI（ChatGPT）", base_urls=("https://api.openai.com/v1",), requires_key=True),
     ModelProvider(provider="minimax", label="MiniMax", base_urls=("https://api.minimaxi.com/v1", "https://api.minimax.io/v1"), requires_key=True),
-    ModelProvider(provider="ollama", label="Ollama", base_urls=("http://127.0.0.1:11434/v1", "http://localhost:11434/v1"), requires_key=False),
+    ModelProvider(
+        provider="ollama",
+        label="Ollama",
+        base_urls=("http://127.0.0.1:11434/v1", "http://localhost:11434/v1", "http://host.docker.internal:11434/v1"),
+        requires_key=False,
+    ),
     ModelProvider(provider="custom", label="自定义兼容接口", base_urls=(), requires_key=False),
 )
 PROBE = ModelClaim(
@@ -200,9 +205,10 @@ class ModelConfigs:
 
     def _chat(self, row: sqlite3.Row, *, testing: bool = False) -> OpenAICompatibleChat:
         provider, base_url = self.endpoint(row["provider"], row["base_url"])
+        timeout = (45 if testing else 60) if not provider.requires_key else (12 if testing else 25)
         return OpenAICompatibleChat(
             model=row["model_id"], api_key=self._decrypt(row), base_url=base_url,
-            timeout=12 if testing else 25, max_retries=0 if testing else 1,
+            timeout=timeout, max_retries=0 if testing else 1,
             requires_api_key=provider.requires_key,
             disable_thinking=provider.provider == "deepseek",
         )
@@ -210,23 +216,25 @@ class ModelConfigs:
     def _embedding(self, row: sqlite3.Row, *, testing: bool = False) -> OpenAICompatibleEmbeddings:
         provider, base_url = self.endpoint(row["provider"], row["base_url"])
         expected_dims = None if testing else row["dimensions"]
+        timeout = (45 if testing else 60) if not provider.requires_key else (15 if testing else 30)
         return OpenAICompatibleEmbeddings(
             model=row["model_id"],
             api_key=self._decrypt(row),
             base_url=base_url,
-            timeout=15 if testing else 30,
+            timeout=timeout,
             max_retries=0 if testing else 2,
             dimensions=expected_dims,
             requires_api_key=provider.requires_key,
         )
 
     def _reranker(self, row: sqlite3.Row, *, testing: bool = False) -> HttpReranker:
-        _, base_url = self.endpoint(row["provider"], row["base_url"])
+        provider, base_url = self.endpoint(row["provider"], row["base_url"])
+        timeout = (45 if testing else 60) if not provider.requires_key else (12 if testing else 20)
         return HttpReranker(
             base_url=base_url,
             model=row["model_id"],
             api_key=self._decrypt(row),
-            timeout=12 if testing else 20,
+            timeout=timeout,
             max_retries=0 if testing else 1,
         )
 
@@ -241,11 +249,12 @@ class ModelConfigs:
 
     def _vlm(self, row: sqlite3.Row, *, testing: bool = False) -> OpenAICompatibleChat:
         provider, base_url = self.endpoint(row["provider"], row["base_url"])
+        timeout = (45 if testing else 60) if not provider.requires_key else (20 if testing else 60)
         return OpenAICompatibleChat(
             model=row["model_id"],
             api_key=self._decrypt(row),
             base_url=base_url,
-            timeout=20 if testing else 60,
+            timeout=timeout,
             max_retries=0 if testing else 1,
             requires_api_key=provider.requires_key,
             disable_thinking=provider.provider == "deepseek",

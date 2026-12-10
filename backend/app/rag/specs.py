@@ -160,8 +160,15 @@ def normalize_phrase(text: str) -> str:
     return re.sub(r"\s+", "", text).strip("，。；：:、的为是有").casefold()
 
 
+_NEGATED_CAMERA_RE = re.compile(
+    r"(?:不需要|无需|不用|不接|不配|没有|无|0\s*路|零路)[^，。；\n]{0,6}(?:工业相机|相机|镜头)",
+    re.IGNORECASE,
+)
+
+
 def detect_profile(text: str) -> str:
-    lowered = text.casefold()
+    cleaned = _NEGATED_CAMERA_RE.sub(" ", text)
+    lowered = cleaned.casefold()
     for key in PROFILE_ORDER:
         if any(alias.casefold() in lowered for alias in PROFILES[key].aliases):
             return key

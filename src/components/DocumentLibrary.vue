@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
-  IconDownload, IconFile, IconFolder, IconFolderPlus, IconRefresh, IconSearch, IconTrash, IconUpload, IconX,
+  IconDownload, IconFile, IconFolder, IconFolderPlus, IconLock, IconRefresh, IconSearch, IconShieldCheck, IconTrash, IconUpload, IconX,
 } from "@tabler/icons-vue";
-import { ApiError } from "../api/salespilot";
+import { ApiError, type DocumentAccessLevel } from "../api/salespilot";
 import {
-  ragWorkspace, workspaceError, type IndexAvailability, type KnowledgeBase, type LibraryEntry, type LibraryFolder,
+  ragWorkspace, workspaceError, type FolderAccessPolicy, type IndexAvailability, type KnowledgeBase, type LibraryEntry, type LibraryFolder,
   type PublishTask,
 } from "../api/ragWorkspace";
+import { salesRolesApi, type SalesRoleView } from "../api/salesRoles";
+import { bi, locale, t } from "../i18n";
 import LibraryDetail from "./LibraryDetail.vue";
 import LibraryIndexManagement from "./LibraryIndexManagement.vue";
 import LibraryRetrievalTest from "./LibraryRetrievalTest.vue";
@@ -18,7 +20,14 @@ const FILE_TYPES = [
   "txt", "md", "markdown", "html", "htm", "json", "png", "jpg", "jpeg", "webp",
 ] as const;
 
-const props = defineProps<{ canManage: boolean; knowledgeBase?: KnowledgeBase; accountScope?: string }>();
+const props = withDefaults(defineProps<{
+  canManage: boolean;
+  knowledgeBase?: KnowledgeBase;
+  accountScope?: string;
+  canDownloadManuals?: boolean;
+}>(), {
+  canDownloadManuals: true,
+});
 const emit = defineEmits<{ expired: [] }>();
 
 const folders = ref<LibraryFolder[]>([]);
@@ -27,6 +36,10 @@ const documents = ref<LibraryEntry[]>([]);
 const activeFolder = ref<string | null>(null);
 const folderName = ref("");
 const creatingFolder = ref(false);
+const availableRoles = ref<SalesRoleView[]>([]);
+const folderAclOpen = ref(false);
+const folderPolicy = ref<FolderAccessPolicy>("inherit");
+const folderAllowedRoles = ref<string[]>([]);
 const uploadPanelOpen = ref(false);
 const moving = ref<LibraryEntry | null>(null);
 const destination = ref<string | null>(null);
@@ -60,16 +73,24 @@ const scopeId = computed(() => {
   return id === "default" ? undefined : id;
 });
 
-const statusLabel = { draft: "待发布", published: "已发布", withdrawn: "已撤回", deleting: "待完成删除" } as const;
+const statusLabel = computed<Record<LibraryEntry["status"], string>>(() => ({
+  draft: bi("待发布", "Draft"),
+  published: bi("已发布", "Published"),
+  withdrawn: bi("已撤回", "Withdrawn"),
+  deleting: bi("待完成删除", "Deleting"),
+}));
 const statusTone = { draft: "unknown", published: "pass", withdrawn: "fail", deleting: "unknown" } as const;
-const indexLabel = { ready: "索引完成", pending: "待索引" } as const;
-const publishStageLabel: Record<PublishTask["stage"], string> = {
-  queued: "排队等待索引",
-  parsing: "正在解析资料",
-  indexing: "正在向量化入库",
-  succeeded: "索引完成",
-  failed: "发布失败",
-};
+const indexLabel = computed<Record<LibraryEntry["index_status"], string>>(() => ({
+  ready: bi("索引完成", "Indexed"),
+  pending: bi("待索引", "Pending Index"),
+}));
+const publishStageLabel = computed<Record<PublishTask["stage"], string>>(() => ({
+  queued: bi("排队等待索引", "Queued"),
+  parsing: bi("正在解析资料", "Parsing"),
+  indexing: bi("正在向量化入库", "Indexing"),
+  succeeded: bi("索引完成", "Indexed"),
+  failed: bi("发布失败", "Failed"),
+}));
 
 function docKey(doc: { document_id: string; version: string }) {
   return doc.document_id + "/" + doc.version;
@@ -89,13 +110,14 @@ function formatBytes(bytes: number): string {
   return Math.max(1, Math.ceil(bytes / 1024)) + " KB";
 }
 function indexSummaryText(doc: LibraryEntry): string {
-  if (doc.status === "deleting") return "待清理索引";
+  if (doc.status === "deleting") return bi("待清理索引", "Cleaning Index");
   const task = activeTask(doc);
-  if (isTaskRunning(task)) return publishStageLabel[task!.stage];
-  return indexLabel[doc.index_status];
+  if (isTaskRunning(task)) return publishStageLabel.value[task!.stage];
+  return indexLabel.value[doc.index_status];
 }
 
 const folderById = computed(() => new Map(folders.value.map(folder => [folder.folder_id, folder])));
+const currentFolderObj = computed(() => (activeFolder.value ? folderById.value.get(activeFolder.value) ?? null : null));
 const subfolders = computed(() => folders.value.filter(folder => folder.parent_id === activeFolder.value));
 const currentFolderDocs = computed(() => documents.value.filter(doc => doc.folder_id === activeFolder.value));
 const publishedCount = computed(() => currentFolderDocs.value.filter(doc => doc.status === "published").length);
@@ -177,9 +199,69 @@ function closeUploadPanel() {
   targetDocument(null);
 }
 
+function docClearanceText(level?: DocumentAccessLevel): string {
+  if (level === "confidential") return t("libraryAcl.clearanceConfidential");
+  if (level === "internal") return t("libraryAcl.clearanceInternal");
+  return t("libraryAcl.clearanceStandard");
+}
+
+async function loadRoles() {
+  if (!props.canManage) return;
+  try {
+    const res = await salesRolesApi.list();
+    availableRoles.value = res.roles ?? [];
+  } catch {
+    availableRoles.value = [];
+  }
+}
+
+function toggleFolderAcl() {
+  const folder = currentFolderObj.value;
+  if (!folder) return;
+  if (!folderAclOpen.value) {
+    folderPolicy.value = folder.access_policy ?? "inherit";
+    folderAllowedRoles.value = [...(folder.allowed_roles ?? [])];
+    folderAclOpen.value = true;
+  } else {
+    folderAclOpen.value = false;
+  }
+}
+
+function saveFolderAcl() {
+  const folder = currentFolderObj.value;
+  if (!folder || !props.canManage) return;
+  void run(async () => {
+    const updated = await ragWorkspace.updateFolderAcl(folder.folder_id, {
+      access_policy: folderPolicy.value,
+      allowed_roles: folderPolicy.value === "restricted" ? [...folderAllowedRoles.value] : [],
+    });
+    folders.value = folders.value.map(item =>
+      item.folder_id === updated.folder_id ? { ...item, ...updated } : item,
+    );
+    folderAclOpen.value = false;
+    notice.value = t("libraryAcl.folderAclSaved");
+  });
+}
+
+function onDocAclUpdated(payload: { document_id: string; access_level: DocumentAccessLevel; allowed_roles: string[] }) {
+  documents.value = documents.value.map(item =>
+    item.document_id === payload.document_id
+      ? { ...item, access_level: payload.access_level, allowed_roles: payload.allowed_roles }
+      : item,
+  );
+  if (selectedDocument.value?.document_id === payload.document_id) {
+    selectedDocument.value = {
+      ...selectedDocument.value,
+      access_level: payload.access_level,
+      allowed_roles: payload.allowed_roles,
+    };
+  }
+}
+
 function navigate(folderId: string | null) {
   activeFolder.value = folderId;
   creatingFolder.value = false;
+  folderAclOpen.value = false;
   folderName.value = "";
   moving.value = null;
   targetDocument(null);
@@ -207,10 +289,10 @@ function createFolder() {
   void run(async () => {
     const folder = await ragWorkspace.createFolder(name, activeFolder.value, scopeId.value);
     folders.value = [...folders.value, folder];
-    folders.value.sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
+    folders.value.sort((left, right) => left.name.localeCompare(right.name, locale.value));
     folderName.value = "";
     creatingFolder.value = false;
-    notice.value = "已创建「" + folder.name + "」。";
+    notice.value = bi(`已创建「${folder.name}」。`, `Folder "${folder.name}" created.`);
   });
 }
 
@@ -229,7 +311,7 @@ function moveDocument() {
       ? { ...item, folder_id: target } : item);
     moving.value = null;
     if (newVersionOf.value?.document_id === doc.document_id) targetDocument(null);
-    notice.value = "已移动资料及其所有版本。";
+    notice.value = bi("已移动资料及其所有版本。", "Moved document and all versions.");
   });
 }
 
@@ -260,7 +342,7 @@ function upload() {
     for (const item of selected) {
       try {
         if (item.size === 0 || item.size > MAX_UPLOAD_BYTES) {
-          throw new Error(`请选择不超过 ${MAX_UPLOAD_BYTES / 1_000_000} MB 的非空文件。`);
+          throw new Error(bi(`请选择不超过 ${MAX_UPLOAD_BYTES / 1_000_000} MB 的非空文件。`, `Select a non-empty file <= ${MAX_UPLOAD_BYTES / 1_000_000} MB.`));
         }
         const placement = target ? { document_id: target.document_id }
           : foldersAvailable.value ? { folder_id: folderId } : {};
@@ -283,8 +365,9 @@ function upload() {
     if (fileInput.value) fileInput.value.value = "";
     const saved = selected.length - failed.length;
     if (!failed.length) closeUploadPanel();
-    if (saved) notice.value = !readyForPublish.value ? "已保存 " + saved + " 份草稿。"
-      : "已保存 " + saved + " 份资料。待发布资料可点击行内「发布索引」立即生效。";
+    if (saved) notice.value = !readyForPublish.value
+      ? bi(`已保存 ${saved} 份草稿。`, `Saved ${saved} draft(s).`)
+      : bi(`已保存 ${saved} 份资料。待发布资料可点击行内「发布索引」立即生效。`, `Saved ${saved} document(s). Click "Publish Index" to activate.`);
   });
 }
 
@@ -315,7 +398,7 @@ async function loadPublishTasks(fromPoll = false) {
       await loadBrowser();
       await readIndex();
       const succeeded = Array.from(previousRunning).some(key => latest[key]?.stage === "succeeded");
-      if (succeeded) notice.value = "索引完成，资料已发布。";
+      if (succeeded) notice.value = bi("索引完成，资料已发布。", "Indexed and published.");
     }
     schedulePublishPoll();
   } catch (failure) {
@@ -332,9 +415,9 @@ function publish(doc: LibraryEntry) {
       if (task.stage === "succeeded") {
         await loadBrowser();
         await readIndex();
-        notice.value = "索引完成，资料已发布。";
+        notice.value = bi("索引完成，资料已发布。", "Indexed and published.");
       } else {
-        notice.value = "已加入异步索引队列，正在后台解析与向量化…";
+        notice.value = bi("已加入异步索引队列，正在后台解析与向量化…", "Queued for background parsing and indexing…");
         schedulePublishPoll();
       }
     } catch (failure) {
@@ -343,14 +426,17 @@ function publish(doc: LibraryEntry) {
       documents.value = documents.value.map(item =>
         item.document_id === updated.document_id && item.version === updated.version
           ? { ...updated, folder_id: item.folder_id } : item);
-      notice.value = "索引完成，资料已发布。";
+      notice.value = bi("索引完成，资料已发布。", "Indexed and published.");
       await readIndex();
     }
   }).finally(() => { publishing.value = false; });
 }
 
 function removeDocument(doc: LibraryEntry) {
-  if (!window.confirm(`删除「${doc.filename}」版本 ${doc.version}？原件和索引将被清理，相关引用和报告可能无法打开。此操作不可恢复。`)) return;
+  if (!window.confirm(bi(
+    `删除「${doc.filename}」版本 ${doc.version}？原件和索引将被清理，相关引用和报告可能无法打开。此操作不可恢复。`,
+    `Delete "${doc.filename}" (${doc.version})? Source file and index chunks will be removed permanently.`,
+  ))) return;
   const sameVersion = (item: LibraryEntry) => item.document_id === doc.document_id && item.version === doc.version;
   void run(async () => {
     try {
@@ -363,7 +449,7 @@ function removeDocument(doc: LibraryEntry) {
     }
     documents.value = documents.value.filter(item => !sameVersion(item));
     if (newVersionOf.value && sameVersion(newVersionOf.value)) targetDocument(null);
-    notice.value = "已删除所选资料版本。";
+    notice.value = bi("已删除所选资料版本。", "Deleted selected document version.");
   });
 }
 
@@ -371,6 +457,7 @@ onMounted(() => {
   void refresh();
   void readIndex();
   void loadPublishTasks();
+  if (props.canManage) void loadRoles();
 });
 onBeforeUnmount(() => {
   alive = false;
@@ -384,14 +471,14 @@ onBeforeUnmount(() => {
     <header class="dl-header">
       <div class="dl-header-main">
         <div class="dl-title-row">
-          <h2 class="dl-title">{{ knowledgeBase ? "资料管理" : "产品资料库" }}</h2>
-          <div class="dl-meta-pills" aria-label="当前目录统计">
-            <span class="dl-stat-pill">共 {{ currentFolderDocs.length }} 份</span>
-            <span class="dl-stat-pill is-published">已发布 {{ publishedCount }}</span>
-            <span v-if="draftCount > 0" class="dl-stat-pill is-draft">待发布 {{ draftCount }}</span>
+          <h2 class="dl-title">{{ knowledgeBase ? bi("资料管理", "Documents") : bi("产品资料库", "Product Library") }}</h2>
+          <div class="dl-meta-pills" :aria-label="bi('当前目录统计', 'Folder stats')">
+            <span class="dl-stat-pill">{{ bi(`共 ${currentFolderDocs.length} 份`, `${currentFolderDocs.length} Total`) }}</span>
+            <span class="dl-stat-pill is-published">{{ bi(`已发布 ${publishedCount}`, `${publishedCount} Published`) }}</span>
+            <span v-if="draftCount > 0" class="dl-stat-pill is-draft">{{ bi(`待发布 ${draftCount}`, `${draftCount} Draft`) }}</span>
           </div>
         </div>
-        <nav class="dl-segmented" aria-label="资料库视图">
+        <nav class="dl-segmented" :aria-label="bi('资料库视图', 'Library views')">
           <button
             class="dl-seg-btn"
             :class="{ active: view === 'documents' && !selectedDocument }"
@@ -400,7 +487,7 @@ onBeforeUnmount(() => {
             :aria-current="view === 'documents' && !selectedDocument ? 'page' : undefined"
             @click="showView('documents')"
           >
-            资料管理
+            {{ bi("资料管理", "Documents") }}
           </button>
           <button
             v-if="canManage && foldersAvailable && readyForRetrieval"
@@ -411,7 +498,7 @@ onBeforeUnmount(() => {
             :aria-current="view === 'retrieval' ? 'page' : undefined"
             @click="showView('retrieval')"
           >
-            检索测试
+            {{ bi("检索测试", "Retrieval Test") }}
           </button>
           <button
             v-if="canManage && index && knowledgeBase"
@@ -422,14 +509,14 @@ onBeforeUnmount(() => {
             :aria-current="view === 'indexes' ? 'page' : undefined"
             @click="showView('indexes')"
           >
-            索引管理
+            {{ bi("索引管理", "Index Management") }}
           </button>
         </nav>
       </div>
 
       <div v-if="view === 'documents' && !selectedDocument" class="dl-header-actions">
         <button class="text-button dl-icon-btn" type="button" :disabled="busy" @click="refresh">
-          <IconRefresh :size="15" aria-hidden="true" /> 刷新
+          <IconRefresh :size="15" aria-hidden="true" /> {{ bi("刷新", "Refresh") }}
         </button>
         <button
           v-if="canManage && foldersAvailable"
@@ -438,7 +525,7 @@ onBeforeUnmount(() => {
           :disabled="busy"
           @click="uploadPanelOpen = false; creatingFolder = !creatingFolder"
         >
-          <IconFolderPlus :size="15" aria-hidden="true" /> 新建文件夹
+          <IconFolderPlus :size="15" aria-hidden="true" /> {{ bi("新建文件夹", "New Folder") }}
         </button>
         <button
           v-if="canManage"
@@ -447,7 +534,7 @@ onBeforeUnmount(() => {
           :disabled="busy"
           @click="uploadPanelOpen && !newVersionOf ? closeUploadPanel() : openUploadPanel(null)"
         >
-          <IconUpload :size="16" aria-hidden="true" /> 上传资料
+          <IconUpload :size="16" aria-hidden="true" /> {{ bi("上传资料", "Upload Docs") }}
         </button>
       </div>
     </header>
@@ -457,8 +544,12 @@ onBeforeUnmount(() => {
       v-if="selectedDocument"
       :key="selectedDocument.document_id"
       :document="selectedDocument"
+      :can-manage="canManage"
+      :can-download-manuals="canDownloadManuals"
+      :available-roles="availableRoles"
       @back="selectedDocument = null"
       @expired="emit('expired')"
+      @acl-updated="onDocAclUpdated"
     />
     <LibraryRetrievalTest
       v-else-if="view === 'retrieval'"
@@ -477,33 +568,33 @@ onBeforeUnmount(() => {
     <template v-else>
       <!-- 索引状态提示与全局反馈 -->
       <p v-if="!readyForRetrieval" class="dl-banner is-info" role="status">
-        {{ index?.reason ?? "等待索引服务接入，当前可先上传并整理草稿。" }}
+        {{ index?.reason ?? bi("等待索引服务接入，当前可先上传并整理草稿。", "Waiting for index adapter; drafts can be uploaded now.") }}
       </p>
       <p v-if="error" class="b1-error" role="alert">{{ error }}</p>
-      <p v-if="publishing" class="dl-banner is-info" role="status">正在建立资料索引…</p>
+      <p v-if="publishing" class="dl-banner is-info" role="status">{{ bi("正在建立资料索引…", "Building document index…") }}</p>
       <p v-else-if="notice" class="feedback" role="status">{{ notice }}</p>
 
       <!-- 按需展开面板：上传资料 / 新增版本（不再常驻占用首屏） -->
       <form
         v-if="canManage && uploadPanelOpen"
         class="dl-drawer-card"
-        aria-label="上传产品资料"
+        :aria-label="bi('上传产品资料', 'Upload Documents')"
         @submit.prevent="upload"
       >
         <div class="dl-drawer-head">
           <div>
-            <h3>{{ newVersionOf ? `上传新版本 · ${newVersionOf.filename}` : "上传产品资料" }}</h3>
+            <h3>{{ newVersionOf ? `${bi("上传新版本", "Upload New Version")} · ${newVersionOf.filename}` : bi("上传产品资料", "Upload Product Documents") }}</h3>
             <p class="muted">
-              支持 PDF、DOCX、PPTX、Excel（XLSX/XLSM/XLS）、CSV/TSV、TXT、Markdown、HTML、JSON 及图片手册（PNG/JPG/WEBP），单文件不超过 200 MB
+              {{ bi("支持 PDF、DOCX、PPTX、Excel（XLSX/XLSM/XLS）、CSV/TSV、TXT、Markdown、HTML、JSON 及图片手册（PNG/JPG/WEBP），单文件不超过 200 MB", "Supports PDF, DOCX, PPTX, Excel, CSV/TSV, TXT, Markdown, HTML, JSON & Images (PNG/JPG/WEBP), up to 200 MB/file") }}
             </p>
           </div>
-          <button class="text-button dl-close-btn" type="button" :disabled="busy" aria-label="收起上传面板" @click="closeUploadPanel">
-            <IconX :size="15" aria-hidden="true" /> 收起
+          <button class="text-button dl-close-btn" type="button" :disabled="busy" :aria-label="bi('收起上传面板', 'Collapse upload panel')" @click="closeUploadPanel">
+            <IconX :size="15" aria-hidden="true" /> {{ bi("收起", "Close") }}
           </button>
         </div>
         <div class="dl-drawer-fields">
           <label class="form-field">
-            <span>选择资料文件</span>
+            <span>{{ bi("选择资料文件", "Select Files") }}</span>
             <input
               ref="fileInput"
               type="file"
@@ -514,23 +605,23 @@ onBeforeUnmount(() => {
             />
           </label>
           <label class="form-field">
-            <span>版本号</span>
+            <span>{{ bi("版本号", "Version") }}</span>
             <input
               v-model.trim="version"
               maxlength="128"
               pattern="[A-Za-z0-9][A-Za-z0-9._\-]*"
               required
               :disabled="busy"
-              placeholder="例如 v1 或 v2"
+              :placeholder="bi('例如 v1 或 v2', 'e.g. v1 or v2')"
             />
           </label>
         </div>
         <div class="dl-drawer-footer">
           <button class="primary-button" type="submit" :disabled="busy || !files.length || !version">
             <IconUpload :size="16" aria-hidden="true" />
-            {{ files.length ? `确认上传（已选 ${files.length} 个文件）` : "确认上传" }}
+            {{ files.length ? bi(`确认上传（已选 ${files.length} 个文件）`, `Upload (${files.length} selected)`) : bi("确认上传", "Confirm Upload") }}
           </button>
-          <button class="text-button" type="button" :disabled="busy" @click="closeUploadPanel">取消</button>
+          <button class="text-button" type="button" :disabled="busy" @click="closeUploadPanel">{{ bi("取消", "Cancel") }}</button>
         </div>
         <ul v-if="uploadIssues.length" class="library-upload-issues" role="alert">
           <li v-for="(issue, idx) in uploadIssues" :key="idx">{{ issue.name }} · {{ issue.message }}</li>
@@ -541,23 +632,23 @@ onBeforeUnmount(() => {
       <form
         v-if="canManage && creatingFolder"
         class="dl-drawer-card dl-inline-card"
-        aria-label="新建文件夹"
+        :aria-label="bi('新建文件夹', 'New Folder')"
         @submit.prevent="createFolder"
       >
         <label class="form-field dl-grow">
-          <span>新文件夹名称（位于当前目录下）</span>
-          <input v-model.trim="folderName" maxlength="100" required :disabled="busy" placeholder="输入目录名称" />
+          <span>{{ bi("新文件夹名称（位于当前目录下）", "New Folder Name (inside current path)") }}</span>
+          <input v-model.trim="folderName" maxlength="100" required :disabled="busy" :placeholder="bi('输入目录名称', 'Enter folder name')" />
         </label>
         <div class="dl-inline-actions">
-          <button class="primary-button" type="submit" :disabled="busy || !folderName">创建目录</button>
-          <button class="text-button" type="button" :disabled="busy" @click="creatingFolder = false; folderName = ''">取消</button>
+          <button class="primary-button" type="submit" :disabled="busy || !folderName">{{ bi("创建目录", "Create Folder") }}</button>
+          <button class="text-button" type="button" :disabled="busy" @click="creatingFolder = false; folderName = ''">{{ bi("取消", "Cancel") }}</button>
         </div>
       </form>
 
       <!-- L2: 独立目录与筛选工具栏区（与数据表格区明确视觉隔离） -->
-      <section class="dl-toolbar-card" aria-label="目录与筛选工具栏">
+      <section class="dl-toolbar-card" :aria-label="bi('目录与筛选工具栏', 'Folder and Filter Toolbar')">
         <div v-if="foldersAvailable" class="dl-directory-bar">
-          <nav class="dl-breadcrumb" aria-label="当前文件夹路径">
+          <nav class="dl-breadcrumb" :aria-label="bi('当前文件夹路径', 'Current Folder Path')">
             <button
               v-if="crumbs.length"
               class="dl-crumb-link"
@@ -565,9 +656,9 @@ onBeforeUnmount(() => {
               :disabled="busy"
               @click="navigate(null)"
             >
-              全部资料
+              {{ bi("全部资料", "All Documents") }}
             </button>
-            <span v-else class="dl-crumb-current" aria-current="location">全部资料</span>
+            <span v-else class="dl-crumb-current" aria-current="location">{{ bi("全部资料", "All Documents") }}</span>
             <template v-for="(folder, idx) in crumbs" :key="folder.folder_id">
               <span class="dl-crumb-sep" aria-hidden="true">/</span>
               <span v-if="idx === crumbs.length - 1" class="dl-crumb-current" aria-current="location">{{ folder.name }}</span>
@@ -575,13 +666,56 @@ onBeforeUnmount(() => {
                 {{ folder.name }}
               </button>
             </template>
+            <button
+              v-if="canManage && currentFolderObj"
+              class="dl-folder-acl-trigger"
+              :class="{ 'is-restricted': currentFolderObj.access_policy === 'restricted' }"
+              type="button"
+              :disabled="busy"
+              @click="toggleFolderAcl"
+            >
+              <IconShieldCheck :size="13" aria-hidden="true" />
+              <span>{{ t("libraryAcl.folderAclTitle") }}</span>
+              <span v-if="currentFolderObj.access_policy === 'restricted'" class="dl-folder-acl-tag">
+                {{ t("libraryAcl.folderRestrictedBadge") }}
+              </span>
+            </button>
           </nav>
 
-          <ul v-if="subfolders.length" class="dl-subfolder-chips" aria-label="子文件夹">
+          <form
+            v-if="canManage && folderAclOpen && currentFolderObj"
+            class="dl-folder-acl-panel"
+            :aria-label="t('libraryAcl.folderAclTitle')"
+            @submit.prevent="saveFolderAcl"
+          >
+            <div class="dl-folder-acl-controls">
+              <label class="form-field">
+                <span>{{ t("libraryAcl.folderAclTitle") }} · {{ currentFolderObj.name }}</span>
+                <select v-model="folderPolicy" name="folder-access-policy" :disabled="busy">
+                  <option value="inherit">{{ t("libraryAcl.folderPolicyInherit") }}</option>
+                  <option value="restricted">{{ t("libraryAcl.folderPolicyRestricted") }}</option>
+                </select>
+              </label>
+              <div v-if="folderPolicy === 'restricted' && availableRoles.length" class="role-checkbox-grid">
+                <label v-for="sr in availableRoles" :key="sr.role_key" class="b2-checkbox">
+                  <input v-model="folderAllowedRoles" type="checkbox" :value="sr.role_key" :disabled="busy" />
+                  <span>{{ locale === "en-US" ? sr.name_en : sr.name_zh }}</span>
+                </label>
+              </div>
+              <div class="dl-inline-actions">
+                <button class="primary-button" type="submit" :disabled="busy">{{ t("libraryAcl.saveFolderAclBtn") }}</button>
+                <button class="text-button" type="button" :disabled="busy" @click="folderAclOpen = false">{{ bi("取消", "Cancel") }}</button>
+              </div>
+            </div>
+          </form>
+
+          <ul v-if="subfolders.length" class="dl-subfolder-chips" :aria-label="bi('子文件夹', 'Subfolders')">
             <li v-for="folder in subfolders" :key="folder.folder_id">
               <button class="dl-folder-chip" type="button" :disabled="busy" @click="navigate(folder.folder_id)">
                 <IconFolder :size="14" aria-hidden="true" />
                 <span>{{ folder.name }}</span>
+                <IconLock v-if="folder.access_policy === 'restricted'" :size="12" aria-hidden="true"
+                  :title="t('libraryAcl.folderRestrictedBadge')" />
               </button>
             </li>
           </ul>
@@ -593,16 +727,16 @@ onBeforeUnmount(() => {
             <input
               v-model="search"
               type="search"
-              aria-label="搜索文件名"
-              placeholder="按文件名快速搜索…"
+              :aria-label="bi('搜索文件名', 'Search by filename')"
+              :placeholder="bi('按文件名快速搜索…', 'Search by filename…')"
             />
           </label>
 
           <div class="dl-filter-selects">
             <label class="dl-select-wrap">
-              <span class="dl-filter-label">类型</span>
-              <select v-model="fileType" aria-label="按文件类型筛选">
-                <option value="">全部类型</option>
+              <span class="dl-filter-label">{{ bi("类型", "Type") }}</span>
+              <select v-model="fileType" :aria-label="bi('按文件类型筛选', 'Filter by file type')">
+                <option value="">{{ bi("全部类型", "All Types") }}</option>
                 <option v-for="type in FILE_TYPES" :key="type" :value="type">
                   {{ type === "md" ? "Markdown (.md)" : type === "markdown" ? "Markdown (.markdown)" : type.toUpperCase() }}
                 </option>
@@ -610,9 +744,9 @@ onBeforeUnmount(() => {
             </label>
 
             <label class="dl-select-wrap">
-              <span class="dl-filter-label">状态</span>
-              <select v-model="statusFilter" aria-label="按发布状态筛选">
-                <option value="">全部状态</option>
+              <span class="dl-filter-label">{{ bi("状态", "Status") }}</span>
+              <select v-model="statusFilter" :aria-label="bi('按发布状态筛选', 'Filter by status')">
+                <option value="">{{ bi("全部状态", "All Statuses") }}</option>
                 <option v-for="(label, state) in statusLabel" :key="state" :value="state">{{ label }}</option>
               </select>
             </label>
@@ -620,32 +754,36 @@ onBeforeUnmount(() => {
 
           <div class="dl-filter-meta">
             <span class="muted">
-              显示 <strong>{{ visibleDocuments.length }}</strong> / {{ currentFolderDocs.length }} 项
+              {{ bi("显示", "Showing") }} <strong>{{ visibleDocuments.length }}</strong> / {{ currentFolderDocs.length }} {{ bi("项", "item(s)") }}
             </span>
             <button v-if="hasActiveFilters" class="text-button dl-reset-btn" type="button" @click="resetFilters">
-              重置筛选
+              {{ bi("重置筛选", "Reset Filters") }}
             </button>
           </div>
         </div>
       </section>
 
       <!-- L3: 独立企业级数据表格区（桌面表格 + 窄屏自适应结构化卡片） -->
-      <section class="dl-table-card" aria-label="资料列表">
+      <section class="dl-table-card" :aria-label="bi('资料列表', 'Document List')">
         <div v-if="loading" class="dl-empty-state" role="status">
-          <p class="muted">正在加载资料列表…</p>
+          <p class="muted">{{ bi("正在加载资料列表…", "Loading documents…") }}</p>
         </div>
 
         <div v-else-if="!visibleDocuments.length && !error" class="dl-empty-state">
           <p class="dl-empty-title">
-            {{ hasActiveFilters ? "没有符合当前筛选条件的资料" : "当前目录暂无产品资料" }}
+            {{ hasActiveFilters ? bi("没有符合当前筛选条件的资料", "No matching documents") : bi("当前目录暂无产品资料", "No product documents here yet") }}
           </p>
           <p class="muted">
-            {{ hasActiveFilters ? "请尝试清空关键词或切换类型、状态筛选条件。" : "点击右上角「上传资料」导入产品手册、表格或课件。" }}
+            {{ hasActiveFilters
+              ? bi("请尝试清空关键词或切换类型、状态筛选条件。", "Try clearing search terms or changing filters.")
+              : canManage
+                ? bi("点击右上角「上传资料」导入产品手册、表格或课件。", "Click \"Upload Docs\" in the top right to import manuals or specs.")
+                : bi("当前目录暂无已发布的产品资料。", "No published product documents are available in this folder.") }}
           </p>
           <div class="dl-empty-actions">
-            <button v-if="hasActiveFilters" class="text-button" type="button" @click="resetFilters">清空筛选条件</button>
+            <button v-if="hasActiveFilters" class="text-button" type="button" @click="resetFilters">{{ bi("清空筛选条件", "Clear Filters") }}</button>
             <button v-else-if="canManage" class="primary-button" type="button" @click="openUploadPanel(null)">
-              <IconUpload :size="15" aria-hidden="true" /> 立即上传资料
+              <IconUpload :size="15" aria-hidden="true" /> {{ bi("立即上传资料", "Upload Documents") }}
             </button>
           </div>
         </div>
@@ -654,16 +792,16 @@ onBeforeUnmount(() => {
           <table class="dl-table">
             <thead>
               <tr>
-                <th scope="col" class="col-name">资料名称</th>
-                <th scope="col" class="col-version">版本 / 大小</th>
-                <th scope="col" class="col-status">发布与索引状态</th>
-                <th scope="col" class="col-actions">操作</th>
+                <th scope="col" class="col-name">{{ bi("资料名称", "Document") }}</th>
+                <th scope="col" class="col-version">{{ bi("版本 / 大小", "Version / Size") }}</th>
+                <th scope="col" class="col-status">{{ bi("发布与索引状态", "Publish & Index Status") }}</th>
+                <th scope="col" class="col-actions">{{ bi("操作", "Actions") }}</th>
               </tr>
             </thead>
             <tbody>
               <template v-for="doc in visibleDocuments" :key="docKey(doc)">
                 <tr class="dl-row" :class="{ 'is-moving': moving?.document_id === doc.document_id && moving?.version === doc.version }">
-                  <td class="col-name" data-label="资料名称">
+                  <td class="col-name" :data-label="bi('资料名称', 'Document')">
                     <div class="dl-name-cell">
                       <span class="dl-ext-badge" :data-ext="fileExt(doc.filename)">
                         <IconFile :size="13" aria-hidden="true" />
@@ -680,6 +818,15 @@ onBeforeUnmount(() => {
                           {{ doc.filename }}
                         </button>
                         <strong v-else class="dl-doc-static">{{ doc.filename }}</strong>
+                        <div v-if="(doc.access_level && doc.access_level !== 'standard') || (doc.allowed_roles?.length ?? 0) > 0" class="dl-doc-acl-badges">
+                          <span v-if="doc.access_level && doc.access_level !== 'standard'" class="dl-clearance-pill" :data-level="doc.access_level">
+                            {{ docClearanceText(doc.access_level) }}
+                          </span>
+                          <span v-if="(doc.allowed_roles?.length ?? 0) > 0" class="dl-clearance-pill is-whitelist">
+                            <IconLock :size="11" aria-hidden="true" />
+                            {{ t("libraryAcl.docWhitelistCount", { count: doc.allowed_roles!.length }) }}
+                          </span>
+                        </div>
                         <p
                           v-if="doc.status === 'draft' && activeTask(doc)?.stage === 'failed' && activeTask(doc)?.error_message"
                           class="dl-inline-error"
@@ -691,14 +838,14 @@ onBeforeUnmount(() => {
                     </div>
                   </td>
 
-                  <td class="col-version" data-label="版本 / 大小">
+                  <td class="col-version" :data-label="bi('版本 / 大小', 'Version / Size')">
                     <div class="dl-version-cell">
                       <code class="dl-version-tag">{{ doc.version }}</code>
                       <span class="muted">{{ formatBytes(doc.size_bytes) }}</span>
                     </div>
                   </td>
 
-                  <td class="col-status" data-label="发布与索引状态">
+                  <td class="col-status" :data-label="bi('发布与索引状态', 'Status')">
                     <div class="dl-status-cell">
                       <span class="outcome" :class="statusTone[doc.status]">{{ statusLabel[doc.status] }}</span>
                       <span class="dl-index-sub" :class="{ 'is-running': isTaskRunning(activeTask(doc)) }">
@@ -707,7 +854,7 @@ onBeforeUnmount(() => {
                     </div>
                   </td>
 
-                  <td class="col-actions" data-label="操作">
+                  <td class="col-actions" :data-label="bi('操作', 'Actions')">
                     <div class="dl-row-actions">
                       <!-- 草稿突出唯一主动作「发布索引」；非草稿突出「下载」 -->
                       <button
@@ -717,7 +864,7 @@ onBeforeUnmount(() => {
                         :disabled="busy || isTaskRunning(activeTask(doc))"
                         @click="publish(doc)"
                       >
-                        {{ isTaskRunning(activeTask(doc)) ? publishStageLabel[activeTask(doc)!.stage] : "发布索引" }}
+                        {{ isTaskRunning(activeTask(doc)) ? publishStageLabel[activeTask(doc)!.stage] : bi("发布索引", "Publish Index") }}
                       </button>
 
                       <button
@@ -725,10 +872,11 @@ onBeforeUnmount(() => {
                         class="dl-action-btn"
                         :class="{ 'is-emphasis': doc.status === 'published' }"
                         type="button"
-                        :disabled="busy"
+                        :disabled="busy || !canDownloadManuals"
+                        :title="!canDownloadManuals ? t('chat.manualPermissionDenied') : undefined"
                         @click="run(() => ragWorkspace.downloadManual(doc))"
                       >
-                        <IconDownload :size="14" aria-hidden="true" /> 下载
+                        <IconDownload :size="14" aria-hidden="true" /> {{ bi("下载", "Download") }}
                       </button>
 
                       <template v-if="canManage">
@@ -739,7 +887,7 @@ onBeforeUnmount(() => {
                           :disabled="busy"
                           @click="targetDocument(doc)"
                         >
-                          新版本
+                          {{ bi("新版本", "New Version") }}
                         </button>
                         <button
                           v-if="doc.status !== 'deleting' && folders.length"
@@ -748,7 +896,7 @@ onBeforeUnmount(() => {
                           :disabled="busy"
                           @click="openMove(doc)"
                         >
-                          移动
+                          {{ bi("移动", "Move") }}
                         </button>
                         <button
                           class="dl-action-btn is-danger"
@@ -757,7 +905,7 @@ onBeforeUnmount(() => {
                           @click="removeDocument(doc)"
                         >
                           <IconTrash :size="14" aria-hidden="true" />
-                          {{ doc.status === "deleting" ? "重试删除" : "删除" }}
+                          {{ doc.status === "deleting" ? bi("重试删除", "Retry Delete") : bi("删除", "Delete") }}
                         </button>
                       </template>
                     </div>
@@ -767,16 +915,16 @@ onBeforeUnmount(() => {
                 <!-- 行内目录移动子行 -->
                 <tr v-if="moving?.document_id === doc.document_id && moving?.version === doc.version" class="dl-move-row">
                   <td colspan="4">
-                    <form class="dl-move-form" aria-label="移动资料及所有版本" @submit.prevent="moveDocument">
-                      <span class="muted">将「{{ doc.filename }}」及全部版本移动至：</span>
-                      <select v-model="destination" :disabled="busy" aria-label="目标文件夹">
-                        <option :value="null">全部资料（根目录）</option>
+                    <form class="dl-move-form" :aria-label="bi('移动资料及所有版本', 'Move Document & Versions')" @submit.prevent="moveDocument">
+                      <span class="muted">{{ bi(`将「${doc.filename}」及全部版本移动至：`, `Move "${doc.filename}" & versions to:`) }}</span>
+                      <select v-model="destination" :disabled="busy" :aria-label="bi('目标文件夹', 'Destination folder')">
+                        <option :value="null">{{ bi("全部资料（根目录）", "All Documents (Root)") }}</option>
                         <option v-for="option in folderChoices" :key="option.id" :value="option.id">{{ option.label }}</option>
                       </select>
                       <button class="primary-button dl-row-primary" type="submit" :disabled="busy || destination === doc.folder_id">
-                        确认移动
+                        {{ bi("确认移动", "Move") }}
                       </button>
-                      <button class="text-button" type="button" :disabled="busy" @click="moving = null">取消</button>
+                      <button class="text-button" type="button" :disabled="busy" @click="moving = null">{{ bi("取消", "Cancel") }}</button>
                     </form>
                   </td>
                 </tr>

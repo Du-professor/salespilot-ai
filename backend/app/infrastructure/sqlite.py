@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     username TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('admin', 'sales', 'catalog_viewer')),
     password_hash TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
     PRIMARY KEY (org_id, user_id),
     UNIQUE (org_id, username)
 );
@@ -71,6 +72,8 @@ CREATE TABLE IF NOT EXISTS library_folders (
     parent_id TEXT,
     name TEXT NOT NULL,
     name_key TEXT NOT NULL,
+    access_policy TEXT NOT NULL DEFAULT 'inherit' CHECK (access_policy IN ('inherit', 'restricted')),
+    allowed_roles_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (org_id, folder_id),
     FOREIGN KEY (org_id, parent_id) REFERENCES library_folders (org_id, folder_id)
 );
@@ -150,6 +153,7 @@ CREATE TABLE IF NOT EXISTS rag_recommendation_turns (
     user_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     knowledge_base_id TEXT NOT NULL DEFAULT 'default',
+    knowledge_base_ids_json TEXT,
     client_request_id TEXT NOT NULL,
     user_text TEXT NOT NULL,
     response_json TEXT NOT NULL,
@@ -318,6 +322,117 @@ CREATE TABLE IF NOT EXISTS training_spar_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_training_spar_turns_session
     ON training_spar_turns (session_id, sequence);
+CREATE TABLE IF NOT EXISTS sales_roles (
+    org_id TEXT NOT NULL,
+    role_key TEXT NOT NULL,
+    name_zh TEXT NOT NULL,
+    name_en TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    permissions_json TEXT NOT NULL DEFAULT '{}',
+    allowed_skill_ids_json TEXT NOT NULL DEFAULT '[]',
+    max_access_level TEXT NOT NULL DEFAULT 'standard' CHECK (max_access_level IN ('standard', 'internal', 'confidential')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, role_key)
+);
+CREATE TABLE IF NOT EXISTS account_sales_roles (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, user_id, role_key),
+    FOREIGN KEY (org_id, role_key) REFERENCES sales_roles (org_id, role_key) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_account_sales_roles_user
+    ON account_sales_roles (org_id, user_id);
+CREATE TABLE IF NOT EXISTS user_preferences (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    locale TEXT NOT NULL DEFAULT 'zh-CN' CHECK (locale IN ('zh-CN', 'en-US')),
+    default_knowledge_base_id TEXT,
+    slash_hint_enabled INTEGER NOT NULL DEFAULT 1 CHECK (slash_hint_enabled IN (0, 1)),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    org_id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    transport TEXT NOT NULL DEFAULT 'streamable_http' CHECK (transport IN ('streamable_http', 'sse')),
+    endpoint_url TEXT NOT NULL,
+    auth_type TEXT NOT NULL DEFAULT 'none' CHECK (auth_type IN ('none', 'bearer', 'api_key_header')),
+    auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+    encrypted_secret BLOB,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    last_status TEXT NOT NULL DEFAULT 'untested' CHECK (last_status IN ('untested', 'healthy', 'error')),
+    last_error TEXT,
+    last_synced_at TEXT,
+    gateway_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, server_id),
+    UNIQUE (org_id, name)
+);
+CREATE TABLE IF NOT EXISTS agent_skills (
+    org_id TEXT NOT NULL,
+    skill_id TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'custom' CHECK (source_type IN ('builtin', 'custom', 'mcp_catalog')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'disabled')),
+    active_version INTEGER NOT NULL DEFAULT 1 CHECK (active_version >= 1),
+    latest_version INTEGER NOT NULL DEFAULT 1 CHECK (latest_version >= 1),
+    allowed_roles_json TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, skill_id),
+    UNIQUE (org_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_skills_org_status
+    ON agent_skills (org_id, status, slug);
+CREATE TABLE IF NOT EXISTS agent_skill_versions (
+    org_id TEXT NOT NULL,
+    skill_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    name_zh TEXT NOT NULL,
+    name_en TEXT NOT NULL,
+    summary_zh TEXT NOT NULL,
+    summary_en TEXT NOT NULL,
+    prompt_template_zh TEXT NOT NULL,
+    prompt_template_en TEXT NOT NULL,
+    output_format TEXT NOT NULL DEFAULT 'markdown',
+    bound_mcp_tools_json TEXT NOT NULL DEFAULT '[]',
+    parameters_schema_json TEXT NOT NULL DEFAULT '{}',
+    raw_skill_md TEXT NOT NULL DEFAULT '',
+    changelog TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, skill_id, version),
+    FOREIGN KEY (org_id, skill_id) REFERENCES agent_skills (org_id, skill_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS library_document_acl (
+    org_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    access_level TEXT NOT NULL DEFAULT 'standard' CHECK (access_level IN ('standard', 'internal', 'confidential')),
+    allowed_roles_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, document_id)
+);
+CREATE TABLE IF NOT EXISTS casbin_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id TEXT NOT NULL,
+    ptype TEXT NOT NULL,
+    v0 TEXT NOT NULL DEFAULT '',
+    v1 TEXT NOT NULL DEFAULT '',
+    v2 TEXT NOT NULL DEFAULT '',
+    v3 TEXT NOT NULL DEFAULT '',
+    v4 TEXT NOT NULL DEFAULT '',
+    v5 TEXT NOT NULL DEFAULT '',
+    UNIQUE (org_id, ptype, v0, v1, v2, v3, v4, v5)
+);
+CREATE INDEX IF NOT EXISTS idx_casbin_rules_org
+    ON casbin_rules (org_id, ptype);
 """
 
 
@@ -348,6 +463,11 @@ class Database:
                     connection.execute(
                         f"ALTER TABLE {table} ADD COLUMN knowledge_base_id TEXT NOT NULL DEFAULT 'default'"
                     )
+            account_columns = {row["name"] for row in connection.execute("PRAGMA table_info(accounts)")}
+            if "disabled" not in account_columns:
+                connection.execute(
+                    "ALTER TABLE accounts ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))"
+                )
             doc_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(library_document_versions)")
             }
@@ -375,6 +495,31 @@ class Database:
                 )
             if "dimensions" not in model_columns:
                 connection.execute("ALTER TABLE model_configs ADD COLUMN dimensions INTEGER")
+            folder_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(library_folders)")
+            }
+            if "access_policy" not in folder_columns:
+                connection.execute(
+                    "ALTER TABLE library_folders ADD COLUMN access_policy TEXT NOT NULL DEFAULT 'inherit'"
+                )
+            if "allowed_roles_json" not in folder_columns:
+                connection.execute(
+                    "ALTER TABLE library_folders ADD COLUMN allowed_roles_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            sales_role_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(sales_roles)")
+            }
+            if "max_access_level" not in sales_role_columns:
+                connection.execute(
+                    "ALTER TABLE sales_roles ADD COLUMN max_access_level TEXT NOT NULL DEFAULT 'standard'"
+                )
+            turn_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(rag_recommendation_turns)")
+            }
+            if "knowledge_base_ids_json" not in turn_columns:
+                connection.execute(
+                    "ALTER TABLE rag_recommendation_turns ADD COLUMN knowledge_base_ids_json TEXT"
+                )
             connection.execute("DROP INDEX IF EXISTS idx_model_configs_active")
             connection.execute(
                 """CREATE UNIQUE INDEX IF NOT EXISTS idx_model_configs_active_capability

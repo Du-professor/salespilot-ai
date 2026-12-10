@@ -6,6 +6,8 @@ from pydantic import Field, StrictBool, model_serializer, model_validator
 from app.contracts.common import ContractModel, Identifier, PositiveInt, Text
 
 RecommendationStatus = Literal["recommended", "needs_input", "insufficient_evidence"]
+DocumentAccessLevel = Literal["standard", "internal", "confidential"]
+FolderAccessPolicy = Literal["inherit", "restricted"]
 IndexState = Literal[
     "legacy", "awaiting_adapter", "building", "ready", "available", "active", "superseded", "retired", "failed",
 ]
@@ -31,6 +33,8 @@ class LibraryDocument(DocumentVersionKey):
     dimensions: PositiveInt | None = None
     digest: str | None = None
     vision_model_config_id: Identifier | None = None
+    access_level: DocumentAccessLevel = "standard"
+    allowed_roles: tuple[str, ...] = ()
 
 
 class EmbeddingModelDescriptor(ContractModel):
@@ -186,19 +190,60 @@ class SpeechTranscription(ContractModel):
     provider: str = "stt"
 
 
+class InvokedSkillSummary(ContractModel):
+    skill_id: Identifier
+    slug: str
+    command: str
+    version: PositiveInt
+    name_zh: str
+    name_en: str
+    output_format: Literal["markdown", "table", "checklist"] = "markdown"
+    mcp_tools_called: tuple[str, ...] = ()
+
+
+class SkillToolObservation(ContractModel):
+    tool_name: str
+    server_name: str = ""
+    content_text: str
+    is_error: bool = False
+
+
+class SkillExecutionContext(ContractModel):
+    skill_id: Identifier
+    slug: str
+    command: str
+    version: PositiveInt
+    name_zh: str
+    name_en: str
+    prompt_template_zh: str
+    prompt_template_en: str
+    output_format: Literal["markdown", "table", "checklist"] = "markdown"
+    tool_observations: tuple[SkillToolObservation, ...] = ()
+
+
 class RecommendationInput(ContractModel):
     conversation_id: Identifier
     client_request_id: Identifier
     text: Annotated[str, Field(max_length=4000)] = ""
     knowledge_base_id: Identifier = "default"
+    knowledge_base_ids: tuple[Identifier, ...] | None = Field(default=None, max_length=16)
     attachment_ids: tuple[Identifier, ...] = Field(default=(), max_length=5)
+    skill_id: Identifier | None = None
+    locale: Literal["zh-CN", "en-US"] = "zh-CN"
 
     @model_validator(mode="after")
     def require_text_or_attachments(self):
         cleaned = self.text.strip()
-        if not cleaned and not self.attachment_ids:
-            raise ValueError("请填写选型需求或上传至少一个附件。")
-        return self.model_copy(update={"text": cleaned})
+        if not cleaned and not self.attachment_ids and self.skill_id is None:
+            raise ValueError("请填写选型需求、选择技能命令或上传至少一个附件。")
+        updates: dict = {"text": cleaned}
+        if self.knowledge_base_ids is not None:
+            deduped = tuple(dict.fromkeys(self.knowledge_base_ids))
+            if not deduped:
+                raise ValueError("请至少选择一个可访问的知识库。")
+            updates["knowledge_base_ids"] = deduped
+            updates["knowledge_base_id"] = deduped[0]
+        return self.model_copy(update=updates)
 
 
 class Citation(DocumentVersionKey):
@@ -239,6 +284,13 @@ class PreviousTurn(ContractModel):
     answer: str
 
 
+class KnowledgeBaseScope(ContractModel):
+    knowledge_base_id: Identifier
+    index_version: Identifier | None = None
+    embedding_model_id: Identifier | None = None
+    embedding_model_revision: str | None = None
+
+
 class RagContext(ContractModel):
     org_id: str
     user_id: str
@@ -249,8 +301,11 @@ class RagContext(ContractModel):
     index_version: Identifier | None = None
     embedding_model_id: Identifier | None = None
     embedding_model_revision: str | None = None
+    knowledge_base_scopes: tuple[KnowledgeBaseScope, ...] = ()
     text_model_config_id: Identifier | None = None
     attachments: tuple[ChatAttachmentContext, ...] = ()
+    locale: Literal["zh-CN", "en-US"] = "zh-CN"
+    skill: SkillExecutionContext | None = None
 
 
 class ManualAttachment(DocumentVersionKey):
@@ -259,6 +314,8 @@ class ManualAttachment(DocumentVersionKey):
 
 class LocatedCitation(Citation):
     filename: str
+    knowledge_base_id: Identifier | None = None
+    knowledge_base_name: str | None = None
 
 
 class RecommendationTurn(ContractModel):
@@ -271,7 +328,9 @@ class RecommendationTurn(ContractModel):
     citations: tuple[LocatedCitation, ...]
     manuals: tuple[ManualAttachment, ...]
     has_report: bool
+    knowledge_base_ids: tuple[Identifier, ...] = ()
     attachments: tuple[ChatAttachmentSummary, ...] = ()
+    invoked_skill: InvokedSkillSummary | None = None
 
 
 class HistoryEntry(ContractModel):
@@ -322,6 +381,7 @@ class ConversationTurn(ContractModel):
 class ConversationHistory(ContractModel):
     conversation_id: Identifier
     knowledge_base_id: Identifier = "default"
+    knowledge_base_ids: tuple[Identifier, ...] = ()
     turns: list[ConversationTurn]
     before: Identifier | None
 

@@ -6,6 +6,7 @@ from .local_embeddings import LocalTransformerEmbeddings
 from .model_catalog import BGE_M3, BGE_SMALL_ZH, LOCAL_MODELS, ModelSpec, model_options, resolve_model_spec
 from .model_registry import RagModelRegistry
 from .pg_store import PgVectorRagStore
+from .qdrant_store import QdrantRagStore
 
 __all__ = [
     "BGE_M3",
@@ -18,6 +19,7 @@ __all__ = [
     "OpenAICompatibleChat",
     "OpenAICompatibleEmbeddings",
     "PgVectorRagStore",
+    "QdrantRagStore",
     "RagModelRegistry",
     "RagSettings",
     "SqliteRagEngine",

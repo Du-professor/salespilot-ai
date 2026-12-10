@@ -76,14 +76,21 @@ def library_index_write(database_path: Path, *, scope: tuple[str, str] | None = 
 
 
 def document_view(row: sqlite3.Row) -> LibraryDocument:
+    from app.auth.kb_guard import normalize_access_level, parse_roles_json
+
+    row_keys = row.keys()
     fields = {
         field: row[field]
         for field in LibraryDocument.model_fields
-        if field != "index_status" and field in row.keys()
+        if field not in {"index_status", "access_level", "allowed_roles"} and field in row_keys
     }
     fields.setdefault("knowledge_base_id", "default")
-    if "deleting" in row.keys() and row["deleting"]:
+    if "deleting" in row_keys and row["deleting"]:
         fields["status"] = "deleting"
+    if "access_level" in row_keys:
+        fields["access_level"] = normalize_access_level(row["access_level"])
+    if "allowed_roles_json" in row_keys:
+        fields["allowed_roles"] = parse_roles_json(row["allowed_roles_json"])
     return LibraryDocument(**fields, index_status="ready" if row["status"] == "published" else "pending")
 
 

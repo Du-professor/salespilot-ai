@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
-  IconBook2, IconChevronDown, IconDownload, IconFileDownload,
+  IconBolt, IconBook2, IconChevronDown, IconDownload, IconFileDownload,
   IconFileText, IconLoader2, IconPaperclip, IconSparkles,
 } from "@tabler/icons-vue";
 import { ragWorkspace, workspaceError, type RecommendationTurn } from "../api/ragWorkspace";
+import { bi, locale, t } from "../i18n";
 
 const props = withDefaults(defineProps<{
   reply: RecommendationTurn;
   variant?: "chat" | "history";
+  canDownloadManuals?: boolean;
+  canExportReports?: boolean;
 }>(), {
   variant: "chat",
+  canDownloadManuals: true,
+  canExportReports: true,
 });
 const emit = defineEmits<{ expired: [] }>();
 const error = ref("");
@@ -144,24 +149,35 @@ async function download(key: string, action: () => Promise<void>) {
 
 <template>
   <div class="reply" :class="{ 'reply--history': variant === 'history' }">
+    <div v-if="reply.invoked_skill" class="reply-skill-banner">
+      <span class="reply-skill-pill">
+        <IconBolt :size="13" aria-hidden="true" />
+        <code>{{ reply.invoked_skill.command }}</code>
+        <span>{{ locale === "en-US" ? reply.invoked_skill.name_en : reply.invoked_skill.name_zh }}</span>
+        <small>v{{ reply.invoked_skill.version }}</small>
+      </span>
+      <span v-if="reply.invoked_skill.mcp_tools_called?.length" class="reply-skill-mcp">
+        {{ t("chat.mcpToolsCalled", { tools: reply.invoked_skill.mcp_tools_called.join(", ") }) }}
+      </span>
+    </div>
     <p v-if="variant !== 'history' && reply.models.length" class="reply-models">{{ reply.models.join(" · ") }}</p>
 
-    <section class="reply-section reply-conclusion" :aria-label="variant === 'history' ? '推荐结论' : undefined">
+    <section class="reply-section reply-conclusion" :aria-label="variant === 'history' ? t('chat.conclusionTitle') : undefined">
       <h3 v-if="variant === 'history'" class="reply-section-title">
         <IconSparkles :size="14" :stroke="1.9" aria-hidden="true" />
-        <span>推荐结论</span>
+        <span>{{ t("chat.conclusionTitle") }}</span>
       </h3>
       <div class="reply-text">
         <p v-for="(paragraph, idx) in answerParagraphs" :key="idx">{{ paragraph }}</p>
       </div>
     </section>
 
-    <section v-if="reply.citations.length" class="reply-section reply-sources-wrap" aria-label="资料依据">
+    <section v-if="reply.citations.length" class="reply-section reply-sources-wrap" :aria-label="t('chat.citationsTitle')">
       <details class="reply-sources">
         <summary class="reply-sources-trigger">
           <span class="reply-sources-trigger-left">
             <IconBook2 :size="15" :stroke="1.8" aria-hidden="true" />
-            <span>资料依据</span>
+            <span>{{ t("chat.citationsTitle") }}</span>
             <span class="reply-sources-count">{{ reply.citations.length }}</span>
           </span>
           <IconChevronDown :size="15" :stroke="2" class="reply-sources-chevron" aria-hidden="true" />
@@ -174,8 +190,9 @@ async function download(key: string, action: () => Promise<void>) {
                 <strong>{{ source.filename }}</strong>
               </span>
               <span class="reply-source-badges">
+                <span v-if="source.knowledge_base_name" class="reply-source-badge is-kb">{{ source.knowledge_base_name }}</span>
                 <span class="reply-source-badge is-version">{{ source.version }}</span>
-                <span v-if="source.page" class="reply-source-badge">第 {{ source.page }} 页</span>
+                <span v-if="source.page" class="reply-source-badge">{{ bi(`第 ${source.page} 页`, `p.${source.page}`) }}</span>
                 <span v-if="source.section" class="reply-source-badge is-section">{{ source.section }}</span>
               </span>
             </div>
@@ -208,21 +225,25 @@ async function download(key: string, action: () => Promise<void>) {
     </section>
 
     <section v-if="reply.manuals.length || reply.has_report" class="reply-section reply-deliverables"
-      aria-label="相关手册与报告">
+      :aria-label="t('chat.deliverablesTitle')">
       <h3 v-if="variant === 'history'" class="reply-section-title">
         <IconPaperclip :size="14" :stroke="1.9" aria-hidden="true" />
-        <span>相关手册与报告</span>
+        <span>{{ t("chat.deliverablesTitle") }}</span>
       </h3>
       <div class="reply-downloads">
-        <button v-if="reply.has_report" class="reply-report-btn" type="button" :disabled="downloadingKey !== null"
+        <button v-if="reply.has_report" class="reply-report-btn" type="button"
+          :disabled="downloadingKey !== null || !canExportReports"
+          :title="!canExportReports ? t('chat.reportPermissionDenied') : undefined"
           :aria-busy="downloadingKey === 'report' || undefined"
           @click="download('report', () => ragWorkspace.downloadReport(reply.turn_id))">
           <IconLoader2 v-if="downloadingKey === 'report'" :size="15" class="is-spinning" aria-hidden="true" />
           <IconFileDownload v-else :size="16" :stroke="1.9" aria-hidden="true" />
-          <span>{{ downloadingKey === "report" ? "正在导出推荐报告…" : "下载推荐报告" }}</span>
+          <span>{{ downloadingKey === "report" ? t("chat.downloadingReport") : t("chat.downloadReport") }}</span>
         </button>
         <button v-for="manual in reply.manuals" :key="manual.document_id + '/' + manual.version"
-          class="reply-manual-chip" type="button" :disabled="downloadingKey !== null"
+          class="reply-manual-chip" type="button"
+          :disabled="downloadingKey !== null || !canDownloadManuals"
+          :title="!canDownloadManuals ? t('chat.manualPermissionDenied') : undefined"
           :aria-busy="downloadingKey === manual.document_id + '/' + manual.version || undefined"
           @click="download(manual.document_id + '/' + manual.version, () => ragWorkspace.downloadManual(manual))">
           <IconLoader2 v-if="downloadingKey === manual.document_id + '/' + manual.version" :size="14"

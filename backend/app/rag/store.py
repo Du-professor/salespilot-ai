@@ -1223,3 +1223,106 @@ class RagChunkStore:
                     (org_id, knowledge_base_id, ver),
                 )
             return tuple(to_purge), purged_docs, purged_chunks
+
+    def load_chunks_by_ids(
+        self,
+        org_id: str,
+        chunk_ids: set[str],
+        *,
+        knowledge_base_id: str = LEGACY_KNOWLEDGE_BASE,
+        index_version: str = LEGACY_INDEX_VERSION,
+    ) -> list[Chunk]:
+        if not chunk_ids:
+            return []
+        ordered = sorted(chunk_ids)
+        legacy = index_version == LEGACY_INDEX_VERSION
+        rows: list[sqlite3.Row] = []
+        with self._connect() as connection:
+            batch_size = 500
+            for start in range(0, len(ordered), batch_size):
+                batch = ordered[start:start + batch_size]
+                placeholders = ", ".join("?" for _ in batch)
+                if legacy:
+                    rows.extend(connection.execute(
+                        f"""SELECT document_id, version, chunk_id, model, page, section, ordinal, text
+                        FROM rag_chunks
+                        WHERE org_id=? AND chunk_id IN ({placeholders})""",
+                        [org_id, *batch],
+                    ).fetchall())
+                else:
+                    rows.extend(connection.execute(
+                        f"""SELECT document_id, version, chunk_id, model, page, section, ordinal,
+                                   text, truncated, parent_id
+                        FROM rag_index_chunks
+                        WHERE org_id=? AND knowledge_base_id=? AND index_version=?
+                          AND chunk_id IN ({placeholders})""",
+                        [org_id, knowledge_base_id, index_version, *batch],
+                    ).fetchall())
+        return [
+            Chunk(
+                org_id=org_id,
+                document_id=row["document_id"],
+                version=row["version"],
+                chunk_id=row["chunk_id"],
+                model=row["model"],
+                page=row["page"],
+                section=row["section"],
+                ordinal=row["ordinal"],
+                text=row["text"],
+                truncated=False if legacy else bool(row["truncated"]),
+                parent_id=None if legacy else row["parent_id"],
+            )
+            for row in rows
+        ]
+
+    def load_parent_siblings(
+        self,
+        org_id: str,
+        parents: set[tuple[str, str, str]],
+        *,
+        knowledge_base_id: str = LEGACY_KNOWLEDGE_BASE,
+        index_version: str = LEGACY_INDEX_VERSION,
+    ) -> list[Chunk]:
+        if not parents or index_version == LEGACY_INDEX_VERSION:
+            return []
+        ordered = sorted(parents)
+        rows: list[sqlite3.Row] = []
+        with self._connect() as connection:
+            batch_size = 200
+            for start in range(0, len(ordered), batch_size):
+                batch = ordered[start:start + batch_size]
+                placeholders = ", ".join("(?, ?, ?)" for _ in batch)
+                params: list = []
+                for doc_id, ver, parent_id in batch:
+                    params.extend((doc_id, ver, parent_id))
+                params.extend((org_id, knowledge_base_id, index_version))
+                rows.extend(connection.execute(
+                    f"""WITH wanted(document_id, version, parent_id) AS (VALUES {placeholders})
+                    SELECT c.document_id, c.version, c.chunk_id, c.model, c.page, c.section, c.ordinal,
+                           c.text, c.truncated, c.parent_id
+                    FROM rag_index_chunks AS c
+                    JOIN wanted AS w
+                      ON c.document_id=w.document_id AND c.version=w.version AND c.parent_id=w.parent_id
+                    WHERE c.org_id=? AND c.knowledge_base_id=? AND c.index_version=?
+                    ORDER BY c.document_id, c.version, c.ordinal""",
+                    params,
+                ).fetchall())
+        return [
+            Chunk(
+                org_id=org_id,
+                document_id=row["document_id"],
+                version=row["version"],
+                chunk_id=row["chunk_id"],
+                model=row["model"],
+                page=row["page"],
+                section=row["section"],
+                ordinal=row["ordinal"],
+                text=row["text"],
+                truncated=bool(row["truncated"]),
+                parent_id=row["parent_id"],
+            )
+            for row in rows
+        ]
+
+    def close(self) -> None:
+        return None

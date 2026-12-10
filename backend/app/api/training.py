@@ -37,6 +37,7 @@ def _audit(request: Request, actor: Principal, action: str, object_id: str | Non
 @router.get("/courses", response_model=list[CourseSummary])
 def list_courses(request: Request, actor: Actor):
     require_permission(actor, "catalog:read")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).list_courses(actor)
 
 
@@ -51,6 +52,7 @@ def create_course(body: CourseCreateInput, request: Request, actor: Actor):
 @router.get("/courses/{course_id}", response_model=CourseDetail)
 def get_course(course_id: Identifier, request: Request, actor: Actor):
     require_permission(actor, "catalog:read")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).get_course(actor, course_id)
 
 
@@ -84,7 +86,7 @@ def generate_study_guide(course_id: Identifier, request: Request, actor: Actor):
     dependencies=[Depends(check_origin)],
 )
 def update_course_progress(course_id: Identifier, body: CourseProgressInput, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     state = TrainingService(request.app.state).set_course_progress(actor, course_id, body.completed)
     _audit(request, actor, "training_course_progress_updated", course_id)
     return state
@@ -95,6 +97,7 @@ def update_course_progress(course_id: Identifier, body: CourseProgressInput, req
 @router.get("/courses/{course_id}/quizzes", response_model=list[QuizDetail])
 def list_course_quizzes(course_id: Identifier, request: Request, actor: Actor):
     require_permission(actor, "catalog:read")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).list_course_quizzes(actor, course_id)
 
 
@@ -126,7 +129,7 @@ def delete_quiz(quiz_id: Identifier, request: Request, actor: Actor):
     dependencies=[Depends(check_origin)],
 )
 def submit_quiz_attempt(quiz_id: Identifier, body: QuizAttemptInput, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     result = TrainingService(request.app.state).submit_quiz_attempt(actor, quiz_id, body)
     _audit(request, actor, "training_quiz_attempted", result.attempt_id)
     return result
@@ -134,7 +137,7 @@ def submit_quiz_attempt(quiz_id: Identifier, body: QuizAttemptInput, request: Re
 
 @router.get("/quizzes/{quiz_id}/attempts", response_model=list[QuizAttemptResult])
 def list_quiz_attempts(quiz_id: Identifier, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).list_quiz_attempts(actor, quiz_id)
 
 
@@ -142,7 +145,7 @@ def list_quiz_attempts(quiz_id: Identifier, request: Request, actor: Actor):
 
 @router.get("/sparring/sessions", response_model=list[SparringSessionSummary])
 def list_sparring_sessions(request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).list_sparring_sessions(actor)
 
 
@@ -153,7 +156,7 @@ def list_sparring_sessions(request: Request, actor: Actor):
     dependencies=[Depends(check_origin)],
 )
 def create_sparring_session(body: SparringSessionCreateInput, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     detail = TrainingService(request.app.state).create_sparring_session(actor, body)
     _audit(request, actor, "training_sparring_started", detail.session_id)
     return detail
@@ -161,7 +164,7 @@ def create_sparring_session(body: SparringSessionCreateInput, request: Request, 
 
 @router.get("/sparring/sessions/{session_id}", response_model=SparringSessionDetail)
 def get_sparring_session(session_id: Identifier, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).get_sparring_session(actor, session_id)
 
 
@@ -171,7 +174,7 @@ def get_sparring_session(session_id: Identifier, request: Request, actor: Actor)
     dependencies=[Depends(check_origin)],
 )
 def send_sparring_turn(session_id: Identifier, body: SparringTurnInput, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     return TrainingService(request.app.state).send_sparring_turn(actor, session_id, body.content)
 
 
@@ -181,7 +184,7 @@ def send_sparring_turn(session_id: Identifier, body: SparringTurnInput, request:
     dependencies=[Depends(check_origin)],
 )
 def evaluate_sparring_session(session_id: Identifier, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     detail = TrainingService(request.app.state).evaluate_sparring_session(actor, session_id)
     _audit(request, actor, "training_sparring_evaluated", session_id)
     return detail
@@ -189,7 +192,7 @@ def evaluate_sparring_session(session_id: Identifier, request: Request, actor: A
 
 @router.delete("/sparring/sessions/{session_id}", status_code=204, dependencies=[Depends(check_origin)])
 def delete_sparring_session(session_id: Identifier, request: Request, actor: Actor):
-    require_permission(actor, "selection:run")
+    require_permission(actor, "training:use")
     TrainingService(request.app.state).delete_sparring_session(actor, session_id)
     _audit(request, actor, "training_sparring_deleted", session_id)
     return Response(status_code=204)

@@ -1,5 +1,6 @@
 export type LoginPortal = "sales" | "admin";
 export type AccountRole = "admin" | "sales" | "catalog_viewer";
+export type DocumentAccessLevel = "standard" | "internal" | "confidential";
 
 export interface SessionUser {
   org_id: string;
@@ -7,6 +8,10 @@ export interface SessionUser {
   username: string;
   role?: AccountRole;
   can_manage_workspace: boolean;
+  groups?: string[];
+  sales_roles?: string[];
+  permissions?: string[];
+  max_access_level?: DocumentAccessLevel;
 }
 export interface UploadedFile { filename: string; content_base64: string }
 export interface CaptchaChallenge {
@@ -49,7 +54,7 @@ export async function request(path: string, init?: RequestInit): Promise<Respons
   return response;
 }
 
-export function jsonRequest(body: unknown, method: "POST" | "PATCH" = "POST"): RequestInit {
+export function jsonRequest(body: unknown, method: "POST" | "PATCH" | "PUT" = "POST"): RequestInit {
   return {
     method,
     headers: { "Content-Type": "application/json" },

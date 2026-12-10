@@ -3,7 +3,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api import (
-    accounts, index_admin, knowledge_bases, library, model_configs, recommendations, session, training,
+    accounts, index_admin, knowledge_bases, library, model_configs, preferences,
+    recommendations, sales_roles, session, skills, training,
 )
 from app.api.errors import install_api_errors
 from app.auth.oidc import OidcVerifier
@@ -17,6 +18,8 @@ from app.infrastructure.model_configs import ModelConfigs
 from app.infrastructure.object_store import ObjectStore, build_object_store
 from app.infrastructure.publish_queue import LibraryPublishQueue
 from app.infrastructure.sqlite import Database
+from app.mcp_skills.gateway import McpSkillRepository
+from app.mcp_skills.security import McpSecretCipher
 from app.settings import Settings
 
 
@@ -27,6 +30,7 @@ def create_app(
     object_store: ObjectStore | None = None,
     redis_client=None,
     oidc_verifier: OidcVerifier | None = None,
+    mcp_http_transport=None,
 ) -> FastAPI:
     settings = settings or Settings.from_environment()
 
@@ -34,12 +38,12 @@ def create_app(
     async def lifespan(app: FastAPI):
         database = Database(settings.database_path)
         database.initialize()
-        for username, password in (
-            ("sales-a", settings.demo_password_a),
-            ("sales-b", settings.demo_password_b),
+        for username, password, demo_role in (
+            ("sales-a", settings.demo_password_a, "admin"),
+            ("sales-b", settings.demo_password_b, "sales"),
         ):
             if password is not None:
-                seed_demo_account(database, username, password.get_secret_value())
+                seed_demo_account(database, username, password.get_secret_value(), role=demo_role)
         active_redis = redis_client
         if active_redis is None and settings.redis_url is not None:
             active_redis = build_redis_client(settings.redis_url.get_secret_value())
@@ -64,6 +68,15 @@ def create_app(
         app.state.publish_queue = publish_queue
         model_store = ModelConfigs(database, settings.model_config_key, settings.model_allowed_base_urls)
         app.state.model_configs = model_store
+        app.state.mcp_skills = McpSkillRepository(
+            database,
+            cipher=McpSecretCipher(settings.model_config_key),
+            allowed_hosts=settings.mcp_allowed_hosts,
+            gateway_mode=settings.mcp_gateway_mode,
+            gateway_url=settings.mcp_gateway_url,
+            gateway_token=(settings.mcp_gateway_token.get_secret_value() if settings.mcp_gateway_token else None),
+            http_transport=mcp_http_transport,
+        )
         app.state.workspace_model_routing = rag_engine is None and settings.rag_mode in {"demo", "local"}
         active_rag_engine = rag_engine
         if app.state.workspace_model_routing:
@@ -77,6 +90,10 @@ def create_app(
                 "index_path": index_path,
                 "store_backend": settings.rag_store_backend,
                 "postgres_dsn": settings.postgres_dsn,
+                "qdrant_url": settings.qdrant_url,
+                "qdrant_api_key": settings.qdrant_api_key,
+                "qdrant_path": settings.qdrant_path,
+                "qdrant_collection_prefix": settings.qdrant_collection_prefix,
                 "models_dir": settings.rag_models_dir,
                 "embedding_device": settings.rag_embedding_device,
                 "docling_artifacts": settings.docling_artifacts,
@@ -103,6 +120,9 @@ def create_app(
             yield
         finally:
             publish_queue.shutdown()
+            close_fn = getattr(active_rag_engine, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     app = FastAPI(
         title="SalesPilot AI",
@@ -114,7 +134,9 @@ def create_app(
     app.state.settings = settings
     install_api_errors(app)
     for router in (
-        session.router, accounts.router, library.router, knowledge_bases.router, index_admin.router,
+        session.router, accounts.router, sales_roles.router, preferences.router,
+        skills.skills_router, skills.mcp_router,
+        library.router, knowledge_bases.router, index_admin.router,
         recommendations.router, model_configs.router, training.router,
     ):
         app.include_router(

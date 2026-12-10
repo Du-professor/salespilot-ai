@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from app.api.errors import ApiProblem
 from app.api.knowledge_bases import DEFAULT_BASE_ID, DEFAULT_BASE_NAME, index_scope, require_base
+from app.auth.kb_guard import authorized_published_documents
 from app.auth.sessions import Principal
 from app.contracts.rag_workspace import (
     DocumentVersionKey, LibraryDocument, RagChunkReader, RagContext, RagDiagnostics, RagUnavailable,
@@ -23,9 +25,27 @@ from app.contracts.training import (
 )
 from app.infrastructure.library import published_documents
 from app.rag.chat import ChatServiceError, re_fence
+from app.rag.dialogue import (
+    CAPABILITY_CUES, _is_greeting, _out_of_domain, is_assistant_capability_question,
+)
 
 _MAX_EVIDENCE_CHUNKS = 24
 _MAX_EVIDENCE_CHARS = 14_000
+
+
+def _is_non_product_query(text: str) -> bool:
+    """识别寒暄、泛化问答、测试占位串或非工业产品范畴词，避免污染检索热词与零命中统计。"""
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    if not re.sub(r"[\s\W_]+", "", cleaned):
+        return True
+    if _is_greeting(cleaned) or is_assistant_capability_question(cleaned) or _out_of_domain(cleaned):
+        return True
+    lowered = cleaned.casefold()
+    if any(cue in lowered for cue in CAPABILITY_CUES):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -365,7 +385,11 @@ class TrainingService:
             for item in selected_raw
             if isinstance(item, dict) and item.get("document_id") and item.get("version")
         )
-        all_published = published_documents(connection, actor.org_id, base_id=kb_id)
+        all_published = (
+            published_documents(connection, actor.org_id, base_id=kb_id)
+            if actor.allows("workspace:manage")
+            else authorized_published_documents(connection, actor, base_id=kb_id)
+        )
         if selected_refs:
             wanted = {(ref.document_id, ref.version) for ref in selected_refs}
             matched = tuple(
@@ -412,15 +436,34 @@ class TrainingService:
             }
             summaries: list[CourseSummary] = []
             is_admin = actor.allows("workspace:manage")
+            authorized_keys_by_kb: dict[str, set[tuple[str, str]]] = {}
             for row in rows:
                 if not is_admin and row["status"] != "published":
                     continue
+                kb_id = row["knowledge_base_id"]
                 try:
-                    require_base(connection, actor, row["knowledge_base_id"])
+                    require_base(connection, actor, kb_id)
                 except ApiProblem:
                     continue
                 doc_keys = _parse_json_or_empty(row["document_keys_json"], [])
-                doc_count = len(doc_keys) if doc_keys else published_by_kb.get(row["knowledge_base_id"], 0)
+                if is_admin:
+                    doc_count = len(doc_keys) if doc_keys else published_by_kb.get(kb_id, 0)
+                else:
+                    if kb_id not in authorized_keys_by_kb:
+                        authorized_keys_by_kb[kb_id] = {
+                            (doc.document_id, doc.version)
+                            for doc in authorized_published_documents(connection, actor, base_id=kb_id)
+                        }
+                    allowed_keys = authorized_keys_by_kb[kb_id]
+                    if doc_keys:
+                        doc_count = sum(
+                            1
+                            for item in doc_keys
+                            if isinstance(item, dict)
+                            and (item.get("document_id"), item.get("version")) in allowed_keys
+                        )
+                    else:
+                        doc_count = len(allowed_keys)
                 prog = progress_map.get(row["course_id"])
                 summaries.append(CourseSummary(
                     course_id=row["course_id"],
@@ -1354,14 +1397,16 @@ class TrainingService:
                 weak_topics=tuple(spar_weak_by_user.get(uid, [])),
             ))
 
-        # 汇总检索热词与零命中缺口
+        # 汇总检索热词与零命中缺口（过滤寒暄/非产品问候）
         hot_agg: dict[str, dict] = {}
         gap_agg: dict[str, dict] = {}
         zero_hit_count = 0
+        valid_query_count = 0
         for r in retrieval_rows:
             q_text = (r["query_preview"] or "").strip()
-            if not q_text:
+            if not q_text or _is_non_product_query(q_text):
                 continue
+            valid_query_count += 1
             hits = int(r["hit_count"])
             is_zero = hits == 0 or r["status"] == "insufficient_evidence"
             if is_zero:
@@ -1410,7 +1455,7 @@ class TrainingService:
             )
             for q, meta in sorted(gap_agg.items(), key=lambda kv: (-kv[1]["count"], kv[1]["last_seen_at"]))[:15]
         )
-        total_q = len(retrieval_rows)
+        total_q = valid_query_count
         overview = DashboardOverview(
             total_sales_members=sales_account_count,
             total_courses=len(course_rows),

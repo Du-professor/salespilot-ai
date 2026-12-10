@@ -137,7 +137,7 @@ a:hover { color: var(--color-violet-hover); }
 }
 
 .brand, .header-actions { display: flex; align-items: center; }
-.brand { flex: 0 0 auto; min-width: 0; gap: 10px; }
+.brand { flex: 0 1 auto; min-width: 0; gap: 10px; }
 .brand span {
   color: var(--color-navy);
   font-family: var(--font-sans);
@@ -146,6 +146,8 @@ a:hover { color: var(--color-violet-hover); }
   line-height: 1.3;
   letter-spacing: var(--tracking-heading);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .header-actions {
   gap: 10px;
@@ -388,7 +390,15 @@ a:hover { color: var(--color-violet-hover); }
 .login-form .primary-button { justify-self: start; }
 .field-unit, .muted { color: var(--color-navy-muted); font-size: 13px; line-height: 1.5; }
 .retry-button { margin-top: var(--spacing-12); }
-.account-label { color: var(--color-navy-muted); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.account-label {
+  max-width: 150px;
+  color: var(--color-navy-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 /* 状态反馈与错误提示 */
 .feedback, .b1-error {
@@ -2225,13 +2235,28 @@ dialog.chat-history::backdrop { background: rgb(10 37 64 / 24%); }
   .chat-shortcut-hint { display: none; }
   .chat-composer-toolbar { flex-wrap: wrap; gap: 8px; padding: 8px 10px 10px; }
   .chat-attachment-chip { max-width: 100%; flex: 1 1 200px; }
+  .training-tabs-shell::before,
+  .training-tabs-shell::after { display: none; }
+  .training-tabs { flex-wrap: wrap; overflow-x: visible; gap: 6px; }
+  .training-tab {
+    flex: 1 1 calc(50% - 6px);
+    justify-content: center;
+    text-align: center;
+    padding: 8px 10px;
+    font-size: 13px;
+    white-space: normal;
+  }
 }
 
 @media (max-width: 560px) {
-  .topbar { min-height: 52px; padding: var(--spacing-8) var(--spacing-12); }
-  .brand { gap: 8px; }
-  .header-actions { gap: 6px; }
-  .topbar .logout-button { padding: 5px 8px; font-size: 12.5px; }
+  .topbar { min-height: 50px; padding: 6px 10px; gap: 6px; }
+  .brand { gap: 6px; flex: 1 1 auto; }
+  .brand span { font-size: 13.5px; }
+  .header-actions { gap: 4px; flex: 0 0 auto; }
+  .header-divider { display: none; }
+  .topbar .settings-trigger-btn { padding: 5px 7px; min-height: 30px; }
+  .topbar .outcome { padding: 2px 6px; font-size: 11px; }
+  .topbar .logout-button { padding: 4px 7px; font-size: 12px; }
   .workspace:not(.is-narrow-drawer) { display: block; }
   .workspace:not(.is-narrow-drawer) .sidebar {
     display: grid;
@@ -2266,11 +2291,15 @@ dialog.chat-history::backdrop { background: rgb(10 37 64 / 24%); }
   .reply-report-btn, .reply-manual-chip { width: 100%; justify-content: flex-start; }
 }
 
+@media (max-width: 560px) {
+  .account-label { max-width: 72px; font-size: 12px; }
+}
+
 @media (max-width: 420px) {
   .main h1 { font-size: var(--text-heading); }
-  .brand span { font-size: 14px; }
-  .account-label { font-size: 12px; }
-  .outcome { padding: 2px 7px; font-size: 11px; }
+  .brand span { font-size: 13px; }
+  .account-label { max-width: 64px; font-size: 11.5px; }
+  .outcome { padding: 2px 6px; font-size: 11px; }
 }
 
 /* 双入口登录与员工账户管理样式 */
@@ -3270,6 +3299,17 @@ dialog.chat-history::backdrop { background: rgb(10 37 64 / 24%); }
   .chat-shortcut-hint { display: none; }
   .chat-composer-toolbar { flex-wrap: wrap; gap: 8px; padding: 8px 10px 10px; }
   .chat-attachment-chip { max-width: 100%; flex: 1 1 200px; }
+  .training-tabs-shell::before,
+  .training-tabs-shell::after { display: none; }
+  .training-tabs { flex-wrap: wrap; overflow-x: visible; gap: 6px; }
+  .training-tab {
+    flex: 1 1 calc(50% - 6px);
+    justify-content: center;
+    text-align: center;
+    padding: 8px 10px;
+    font-size: 13px;
+    white-space: normal;
+  }
 }
 
 @media (max-width: 560px) {
@@ -3282,4 +3322,881 @@ dialog.chat-history::backdrop { background: rgb(10 37 64 / 24%); }
 
 @media (max-width: 440px) {
   .training-kpi-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 顶栏设置与语言切换按钮 */
+.topbar .settings-trigger-btn,
+.topbar .lang-switch-btn {
+  min-height: 34px;
+  padding: 6px 10px;
+  color: var(--color-navy);
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: var(--radius-buttons);
+  background: var(--color-card-white);
+  font-size: 13px;
+  font-weight: 500;
+}
+.topbar .settings-trigger-btn:enabled:hover,
+.topbar .lang-switch-btn:enabled:hover {
+  background: var(--color-hover-surface);
+  border-color: rgb(99 91 255 / 32%);
+  color: var(--color-violet);
+}
+
+/* 工作台设置模态窗 */
+.settings-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(88dvh, 720px);
+  padding: 0;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: var(--radius-cards);
+  background: var(--color-card-white);
+  color: var(--color-navy);
+  box-shadow: var(--elevation-popover);
+}
+.settings-dialog::backdrop {
+  background: rgb(10 37 64 / 36%);
+  backdrop-filter: blur(2px);
+}
+.settings-dialog-card {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  max-height: min(88dvh, 720px);
+}
+.settings-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--spacing-12);
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--color-hairline);
+}
+.settings-dialog-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.settings-dialog-title > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--color-violet);
+}
+.settings-dialog-title h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--color-navy);
+}
+.settings-dialog-title p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.settings-dialog-body {
+  display: grid;
+  gap: 18px;
+  padding: 18px 22px;
+  overflow-y: auto;
+}
+.settings-section {
+  display: grid;
+  gap: 10px;
+}
+.settings-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--color-navy);
+}
+.settings-section-title svg { color: var(--color-violet); }
+.settings-section-hint { margin: 0; font-size: 12.5px; }
+.settings-lang-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.settings-lang-card {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  text-align: left;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: 10px;
+  background: var(--color-haze);
+  color: var(--color-navy);
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+.settings-lang-card:hover:not(:disabled) {
+  border-color: rgb(99 91 255 / 42%);
+  background: var(--color-card-white);
+}
+.settings-lang-card.active {
+  border-color: var(--color-violet);
+  background: rgb(99 91 255 / 7%);
+  box-shadow: 0 0 0 2px var(--color-violet-ring);
+}
+.settings-lang-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.settings-lang-card.active .settings-lang-head { color: var(--color-violet); }
+.settings-lang-card > span { font-size: 12px; color: var(--color-navy-muted); }
+.settings-checkbox {
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 10px;
+  background: var(--color-haze);
+}
+.settings-checkbox > span {
+  display: grid;
+  gap: 2px;
+}
+.settings-checkbox small { font-size: 12px; font-weight: 400; }
+.settings-access-box {
+  padding: 12px 14px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 10px;
+  background: var(--color-haze);
+}
+.settings-access-row {
+  display: grid;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.settings-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.settings-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 22px 16px;
+  border-top: 1px solid var(--color-hairline);
+  background: var(--color-haze);
+}
+
+/* 销售角色与数据权限管理 */
+.accounts-tabs-shell { margin-top: var(--spacing-16); }
+.role-presets-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.role-editor-box {
+  display: grid;
+  gap: 16px;
+  padding: 18px 20px;
+  border: 1px solid rgb(99 91 255 / 28%);
+  border-radius: var(--radius-cards);
+  background: var(--color-haze);
+}
+.role-editor-box h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--color-navy);
+}
+.role-editor-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.role-checkbox-group {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+.role-checkbox-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--color-navy);
+}
+.role-checkbox-grid {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 8px;
+  background: var(--color-card-white);
+}
+.kb-policy-inline {
+  margin-left: 6px;
+  font-style: normal;
+  font-size: 11px;
+  color: var(--color-navy-muted);
+}
+.kb-unchecked-public-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgb(99 91 255 / 26%);
+  background: var(--color-violet-soft);
+  color: var(--color-navy);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.account-inline-role-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.account-inline-select {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: var(--radius-inputs);
+  background: var(--color-card-white);
+  color: var(--color-navy);
+}
+.sales-role-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .role-editor-split { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 560px) {
+  .settings-trigger-text { display: none; }
+  .settings-lang-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings-dialog-head,
+  .settings-dialog-body,
+  .settings-dialog-foot { padding-inline: 16px; }
+}
+
+/* 技能仓库与 MCP 插件服务管理 */
+.skills-workspace-panel {
+  display: grid;
+  gap: var(--spacing-16);
+  min-width: 0;
+}
+.skills-heading-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.skills-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.skills-filter-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.is-active-filter {
+  border-color: var(--color-violet);
+  background: var(--color-violet-soft);
+  color: var(--color-violet);
+  font-weight: 600;
+}
+.skills-file-label {
+  cursor: pointer;
+}
+.skills-md-textarea {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.skills-catalog-list {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.skill-card-item {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-cards);
+  background: var(--color-card-white);
+  min-width: 0;
+}
+.skill-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.skill-card-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.skill-command-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pills);
+  background: var(--color-violet-soft);
+  color: var(--color-violet);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.skill-card-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.skill-detail-drawer {
+  display: grid;
+  gap: 16px;
+  margin-top: 4px;
+  padding: 16px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 10px;
+  background: var(--color-haze);
+  min-width: 0;
+}
+.skill-detail-section {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.skill-detail-section h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--color-navy);
+}
+.skill-gov-controls {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.skill-inline-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.skill-version-timeline {
+  display: grid;
+  gap: 8px;
+}
+.skill-version-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 8px;
+  background: var(--color-card-white);
+}
+.skill-version-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.skill-md-preview {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--surface-navy-stage);
+  color: rgb(255 255 255 / 92%);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.skills-ssrf-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 10px;
+  background: var(--color-haze);
+  color: var(--color-navy-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.skills-ssrf-note svg { flex: none; color: var(--color-violet); }
+.skills-tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .skill-gov-controls { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 选型对话斜杠 Skill 快捷命令、已选技能胶囊与回复徽标 */
+.chat-empty-skills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+  max-width: 680px;
+}
+.chat-empty-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: var(--radius-pills);
+  background: var(--color-card-white);
+  color: var(--color-navy);
+  font-size: 12.5px;
+  line-height: 1.3;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.chat-empty-skill-chip:hover {
+  border-color: rgb(99 91 255 / 45%);
+  background: var(--color-violet-soft);
+  color: var(--color-violet);
+}
+.chat-empty-skill-chip svg { color: var(--color-violet); flex: none; }
+.chat-empty-skill-chip code {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--color-violet);
+}
+.chat-composer-box { position: relative; }
+.chat-slash-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  display: grid;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: 12px;
+  background: var(--color-card-white);
+  box-shadow: 0 12px 32px rgb(10 37 64 / 12%);
+  overflow: hidden;
+}
+.chat-slash-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-hairline);
+  background: var(--color-haze);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-navy-muted);
+}
+.chat-slash-popover-list {
+  display: grid;
+  max-height: 248px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.chat-slash-option {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  color: var(--color-navy);
+  cursor: pointer;
+}
+.chat-slash-option.is-active,
+.chat-slash-option:hover {
+  background: var(--color-violet-soft);
+}
+.chat-slash-option-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+.chat-slash-cmd {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--color-violet);
+}
+.chat-slash-ver {
+  padding: 1px 6px;
+  border-radius: var(--radius-pills);
+  background: var(--color-haze);
+  border: 1px solid var(--color-hairline);
+  font-size: 11px;
+  color: var(--color-navy-muted);
+}
+.chat-slash-mcp {
+  padding: 1px 6px;
+  border-radius: var(--radius-pills);
+  background: rgb(99 91 255 / 12%);
+  color: var(--color-violet);
+  font-size: 11px;
+  font-weight: 600;
+}
+.chat-slash-option-desc {
+  font-size: 12px;
+  color: var(--color-navy-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-slash-empty {
+  margin: 0;
+  padding: 14px 12px;
+  font-size: 12.5px;
+  text-align: center;
+}
+.chat-selected-skill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border: 1px solid rgb(99 91 255 / 26%);
+  border-radius: 10px;
+  background: rgb(99 91 255 / 6%);
+}
+.chat-selected-skill-pill,
+.reply-skill-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--color-navy);
+}
+.chat-selected-skill-pill svg,
+.reply-skill-pill svg { color: var(--color-violet); flex: none; }
+.chat-selected-skill-pill code,
+.reply-skill-pill code {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--color-violet);
+}
+.chat-selected-skill-pill small,
+.reply-skill-pill small {
+  color: var(--color-navy-muted);
+  font-size: 11.5px;
+}
+.chat-skill-trigger.is-active {
+  border-color: var(--color-violet);
+  background: var(--color-violet-soft);
+  color: var(--color-violet);
+}
+.reply-skill-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgb(99 91 255 / 22%);
+  background: rgb(99 91 255 / 5%);
+}
+.reply-skill-mcp {
+  font-size: 11.5px;
+  color: var(--color-navy-muted);
+}
+.history-skill-pill {
+  padding: 2px 8px;
+  border-radius: var(--radius-pills);
+  border: 1px solid rgb(99 91 255 / 24%);
+  background: rgb(99 91 255 / 8%);
+  color: var(--color-violet);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+@media (max-width: 560px) {
+  .chat-empty-skills { justify-content: flex-start; }
+  .chat-slash-option-desc { white-space: normal; }
+}
+
+/* 三级知识库权限（目录 ACL 与文档密级标签） */
+.dl-folder-acl-trigger {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pills);
+  border: 1px solid var(--color-hairline-strong);
+  background: var(--color-card-white);
+  color: var(--color-navy-muted);
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+.dl-folder-acl-trigger:hover {
+  border-color: var(--color-violet);
+  color: var(--color-violet);
+  background: var(--color-violet-soft);
+}
+.dl-folder-acl-trigger.is-restricted {
+  border-color: rgb(99 91 255 / 32%);
+  background: rgb(99 91 255 / 7%);
+  color: var(--color-violet);
+}
+.dl-folder-acl-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-pills);
+  background: rgb(99 91 255 / 14%);
+  font-size: 11px;
+  font-weight: 600;
+}
+.dl-folder-acl-panel {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-inputs);
+  border: 1px solid rgb(99 91 255 / 22%);
+  background: rgb(99 91 255 / 4%);
+}
+.dl-folder-acl-controls {
+  display: grid;
+  gap: 10px;
+}
+.dl-doc-acl-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.dl-clearance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pills);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--color-hairline-strong);
+  background: var(--color-haze);
+  color: var(--color-navy-muted);
+}
+.dl-clearance-pill[data-level="internal"] {
+  color: #8a5300;
+  background: rgb(217 119 6 / 10%);
+  border-color: rgb(217 119 6 / 24%);
+}
+.dl-clearance-pill[data-level="confidential"] {
+  color: #b42318;
+  background: rgb(220 38 38 / 9%);
+  border-color: rgb(220 38 38 / 24%);
+}
+.dl-clearance-pill.is-whitelist {
+  color: var(--color-violet);
+  background: rgb(99 91 255 / 8%);
+  border-color: rgb(99 91 255 / 24%);
+}
+.library-doc-acl-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-cards);
+  border: 1px solid rgb(99 91 255 / 20%);
+  background: rgb(99 91 255 / 3%);
+}
+.library-doc-acl-grid {
+  display: grid;
+  gap: 12px;
+}
+
+/* Batch E: 单对话多知识库联合选择浮层与来源徽章 */
+.chat-kb-picker-wrap {
+  position: relative;
+  min-width: 0;
+  max-width: min(100%, 360px);
+}
+.chat-kb-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: var(--radius-buttons);
+  background: var(--color-haze);
+  color: var(--color-navy);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.chat-kb-trigger:not(.is-locked):hover {
+  border-color: rgb(99 91 255 / 42%);
+  background: var(--color-card-white);
+}
+.chat-kb-trigger.is-open,
+.chat-kb-trigger.is-multi {
+  border-color: rgb(99 91 255 / 48%);
+  background: rgb(99 91 255 / 6%);
+}
+.chat-kb-trigger.is-locked {
+  opacity: 0.78;
+  cursor: not-allowed;
+}
+.chat-kb-trigger-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-kb-count-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pills);
+  background: var(--color-violet);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}
+.chat-kb-chevron {
+  flex: none;
+  color: var(--color-navy-muted);
+  transition: transform 140ms ease;
+}
+.chat-kb-trigger.is-open .chat-kb-chevron {
+  transform: rotate(180deg);
+}
+.chat-kb-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 21;
+  display: grid;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: 12px;
+  background: var(--color-card-white);
+  box-shadow: 0 12px 32px rgb(10 37 64 / 12%);
+  overflow: hidden;
+}
+.chat-kb-popover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-hairline);
+  background: var(--color-haze);
+}
+.chat-kb-popover-head strong {
+  display: block;
+  font-size: 12.5px;
+  color: var(--color-navy);
+}
+.chat-kb-popover-head p {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+}
+.chat-kb-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chat-kb-popover-list {
+  display: grid;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 6px;
+  gap: 4px;
+}
+.chat-kb-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.chat-kb-option:hover {
+  background: var(--color-hover-surface);
+}
+.chat-kb-option.is-selected {
+  border-color: rgb(99 91 255 / 26%);
+  background: rgb(99 91 255 / 6%);
+}
+.chat-kb-option input {
+  flex: none;
+  accent-color: var(--color-violet);
+}
+.chat-kb-option-body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.chat-kb-option-body strong {
+  font-size: 13px;
+  color: var(--color-navy);
+  overflow-wrap: anywhere;
+}
+.chat-kb-option-body small {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.chat-kb-option-id {
+  flex: none;
+  font-size: 11px;
+  color: var(--color-navy-muted);
+}
+.reply-source-badge.is-kb {
+  color: #0e7a4b;
+  border-color: rgb(14 122 75 / 24%);
+  background: rgb(14 122 75 / 8%);
+  font-weight: 600;
+}
+@media (max-width: 560px) {
+  .chat-kb-picker-wrap { max-width: 100%; flex: 1 1 180px; }
+  .chat-kb-trigger { width: 100%; justify-content: space-between; }
+  .chat-kb-trigger-label { flex: 1; text-align: left; }
+  .chat-kb-option-id { display: none; }
 }

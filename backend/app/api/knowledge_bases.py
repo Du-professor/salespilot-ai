@@ -8,6 +8,7 @@ from pydantic import Field, StringConstraints
 
 from app.api.errors import ApiProblem
 from app.api.session import check_origin, require_permission, require_principal
+from app.auth.kb_guard import sync_org_casbin_rules
 from app.auth.sessions import Principal
 from app.contracts.common import ContractModel, Identifier, Text
 from app.contracts.rag_workspace import IndexDescriptor
@@ -144,6 +145,15 @@ def _has_grant(connection: sqlite3.Connection, actor: Principal, base_id: str) -
 
 def can_access_base(connection: sqlite3.Connection, actor: Principal, base_id: str) -> bool:
     if base_id == DEFAULT_BASE_ID:
+        if actor.allows("workspace:manage"):
+            return True
+        override = connection.execute(
+            """SELECT access_policy FROM library_knowledge_bases
+            WHERE org_id=? AND knowledge_base_id=?""",
+            (actor.org_id, DEFAULT_BASE_ID),
+        ).fetchone()
+        if override is not None and override["access_policy"] == "restricted":
+            return _has_grant(connection, actor, DEFAULT_BASE_ID)
         return True
     row = connection.execute(
         """SELECT base.access_policy, EXISTS (
@@ -168,14 +178,16 @@ def can_access_base(connection: sqlite3.Connection, actor: Principal, base_id: s
 def accessible_base_ids(connection: sqlite3.Connection, actor: Principal) -> set[str] | None:
     if actor.allows("workspace:manage"):
         return None
-    allowed = {DEFAULT_BASE_ID}
+    allowed: set[str] = set()
+    if can_access_base(connection, actor, DEFAULT_BASE_ID):
+        allowed.add(DEFAULT_BASE_ID)
     rows = connection.execute(
         """SELECT knowledge_base_id, access_policy FROM library_knowledge_bases AS base
-        WHERE org_id=? AND EXISTS (
+        WHERE org_id=? AND knowledge_base_id != ? AND EXISTS (
             SELECT 1 FROM library_document_versions AS doc
             WHERE doc.org_id=base.org_id AND doc.knowledge_base_id=base.knowledge_base_id AND doc.status='published'
         )""",
-        (actor.org_id,),
+        (actor.org_id, DEFAULT_BASE_ID),
     ).fetchall()
     for row in rows:
         kb_id = row["knowledge_base_id"]
@@ -192,7 +204,7 @@ def require_base(connection: sqlite3.Connection, actor: Principal, base_id: str)
 def index_scope(connection: sqlite3.Connection, org_id: str, base_id: str) -> dict:
     if base_id == DEFAULT_BASE_ID:
         override = connection.execute(
-            """SELECT name, description, text_model_config_id, vision_model_config_id
+            """SELECT name, description, access_policy, text_model_config_id, vision_model_config_id
             FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?""",
             (org_id, DEFAULT_BASE_ID),
         ).fetchone()
@@ -200,11 +212,12 @@ def index_scope(connection: sqlite3.Connection, org_id: str, base_id: str) -> di
             {
                 "name": override["name"],
                 "description": override["description"],
+                "access_policy": override["access_policy"],
                 "text_model_config_id": override["text_model_config_id"],
                 "vision_model_config_id": override["vision_model_config_id"],
             }
             if override is not None
-            else {}
+            else {"access_policy": "org_published"}
         )
         activated = connection.execute(
             """SELECT index_version, embedding_model_id, embedding_model_revision
@@ -330,7 +343,12 @@ def list_knowledge_bases(request: Request, actor: Actor):
             row for row in rows
             if can_access_base(connection, actor, row["knowledge_base_id"])
         ]
-    bases = [active_default, *(KnowledgeBase(**dict(row)) for row in visible_rows)]
+        default_visible = can_access_base(connection, actor, DEFAULT_BASE_ID)
+    bases = (
+        [active_default, *(KnowledgeBase(**dict(row)) for row in visible_rows)]
+        if default_visible
+        else [KnowledgeBase(**dict(row)) for row in visible_rows]
+    )
     return _with_model_names(request, actor.org_id, bases)
 
 
@@ -494,14 +512,12 @@ def update_knowledge_base(
 @router.get("/knowledge-bases/{knowledge_base_id}/acl", response_model=KnowledgeBaseAcl)
 def get_knowledge_base_acl(knowledge_base_id: Identifier, request: Request, actor: Actor) -> KnowledgeBaseAcl:
     require_permission(actor, "workspace:manage")
-    if knowledge_base_id == DEFAULT_BASE_ID:
-        return KnowledgeBaseAcl(knowledge_base_id=DEFAULT_BASE_ID, access_policy="org_published", grants=())
     with request.app.state.database.connect() as connection:
         row = connection.execute(
             "SELECT access_policy FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?",
             (actor.org_id, knowledge_base_id),
         ).fetchone()
-        if row is None:
+        if row is None and knowledge_base_id != DEFAULT_BASE_ID:
             raise ApiProblem(404, "knowledge_base_not_found", "找不到可访问的知识库。")
         grants = connection.execute(
             """SELECT subject_type, subject_id FROM library_kb_grants
@@ -510,8 +526,42 @@ def get_knowledge_base_acl(knowledge_base_id: Identifier, request: Request, acto
         ).fetchall()
     return KnowledgeBaseAcl(
         knowledge_base_id=knowledge_base_id,
-        access_policy=row["access_policy"],
+        access_policy=row["access_policy"] if row is not None else "org_published",
         grants=tuple(KnowledgeBaseGrant(subject_type=g["subject_type"], subject_id=g["subject_id"]) for g in grants),
+    )
+
+
+def ensure_default_kb_row(connection: sqlite3.Connection, org_id: str, now_iso: str) -> None:
+    """当默认知识库尚未创建元数据行时，按需初始化一行以便保存受限 ACL 策略。"""
+    existing = connection.execute(
+        "SELECT 1 FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?",
+        (org_id, DEFAULT_BASE_ID),
+    ).fetchone()
+    if existing is not None:
+        return
+    scope = index_scope(connection, org_id, DEFAULT_BASE_ID)
+    default_name = scope.get("name", DEFAULT_BASE_NAME)
+    connection.execute(
+        """INSERT INTO library_knowledge_bases
+        (org_id, knowledge_base_id, name, name_key, description, embedding_model_id,
+         embedding_model_revision, active_index_version, index_state, access_policy,
+         text_model_config_id, vision_model_config_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'org_published', ?, ?, ?)
+        ON CONFLICT (org_id, knowledge_base_id) DO NOTHING""",
+        (
+            org_id,
+            DEFAULT_BASE_ID,
+            default_name,
+            default_name.casefold(),
+            scope.get("description", ""),
+            scope["embedding_model_id"],
+            scope.get("embedding_model_revision"),
+            scope.get("active_index_version"),
+            scope.get("index_state", "legacy"),
+            scope.get("text_model_config_id"),
+            scope.get("vision_model_config_id"),
+            now_iso,
+        ),
     )
 
 
@@ -524,12 +574,12 @@ def update_knowledge_base_acl(
     knowledge_base_id: Identifier, body: KnowledgeBaseAclUpdate, request: Request, actor: Actor,
 ) -> KnowledgeBaseAcl:
     require_permission(actor, "workspace:manage")
-    if knowledge_base_id == DEFAULT_BASE_ID:
-        raise ApiProblem(409, "default_kb_acl_immutable", "默认知识库保持全组织已发布可见；请为受限资料创建独立知识库。")
     now = datetime.now(UTC).isoformat()
     deduped = list(dict.fromkeys((g.subject_type, g.subject_id) for g in body.grants))
     with request.app.state.database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        if knowledge_base_id == DEFAULT_BASE_ID:
+            ensure_default_kb_row(connection, actor.org_id, now)
         row = connection.execute(
             "SELECT 1 FROM library_knowledge_bases WHERE org_id=? AND knowledge_base_id=?",
             (actor.org_id, knowledge_base_id),
@@ -550,6 +600,7 @@ def update_knowledge_base_acl(
                 VALUES (?, ?, ?, ?, ?)""",
                 [(actor.org_id, knowledge_base_id, stype, sid, now) for stype, sid in deduped],
             )
+        sync_org_casbin_rules(connection, actor.org_id)
         record_audit(
             connection, org_id=actor.org_id, user_id=actor.user_id, action="knowledge_base_acl_updated",
             request_id=request.state.request_id, object_id=knowledge_base_id,

@@ -9,10 +9,17 @@ import {
   trainingApi, type CourseDetail, type CourseSummary, type QuizAttemptResult, type QuizDetail,
   type SparringScenarioType, type SparringSessionDetail, type SparringSessionSummary, type TrainingDashboard,
 } from "../api/training";
+import { bi, formatDateTime, locale, t } from "../i18n";
 
 type TrainingTab = "courses" | "quizzes" | "sparring" | "dashboard";
 
-const props = defineProps<{ canManage: boolean; accountScope?: string }>();
+const props = withDefaults(defineProps<{
+  canManage: boolean;
+  accountScope?: string;
+  canDownloadManuals?: boolean;
+}>(), {
+  canDownloadManuals: true,
+});
 const emit = defineEmits<{ expired: [] }>();
 
 const activeTab = ref<TrainingTab>("courses");
@@ -71,11 +78,11 @@ const tableWrapRef = ref<HTMLElement | null>(null);
 const tableScrolledLeft = ref(false);
 const tableCanScrollRight = ref(false);
 
-const scenarioLabels: Record<SparringScenarioType, string> = {
-  vague_discovery: "模糊需求挖需",
-  tech_objection: "技术参数异议攻防",
-  custom_persona: "自定义客户画像",
-};
+const scenarioLabels = computed<Record<SparringScenarioType, string>>(() => ({
+  vague_discovery: bi("模糊需求挖需", "Fuzzy Discovery"),
+  tech_objection: bi("技术参数异议攻防", "Technical Spec Objection"),
+  custom_persona: bi("自定义客户画像", "Custom Customer Persona"),
+}));
 
 const activeQuiz = computed(() => quizzes.value.find(item => item.quiz_id === activeQuizId.value) ?? null);
 const sparCourseOptions = computed(() => courses.value.filter(c => c.knowledge_base_id === sparKbId.value));
@@ -101,11 +108,11 @@ async function loadBasesAndCourses() {
     ragWorkspace.knowledgeBases().catch(() => null),
     trainingApi.listCourses(),
   ]);
-  bases.value = kbList && kbList.length
+    bases.value = kbList && kbList.length
     ? kbList
     : [{
       knowledge_base_id: "default",
-      name: "默认知识库",
+      name: bi("默认知识库", "Default Knowledge Base"),
       description: "",
       embedding_model_id: "workspace-default",
       index_state: "legacy",
@@ -185,7 +192,10 @@ async function createCourse() {
     courses.value = await trainingApi.listCourses();
     selectedCourse.value = created;
     quizCourseId.value = created.course_id;
-    notice.value = `已创建课程「${created.title}」，可点击「AI 提炼卖点讲义」自动生成导学。`;
+    notice.value = bi(
+      `已创建课程「${created.title}」，可点击「AI 提炼卖点讲义」自动生成导学。`,
+      `Course "${created.title}" created. Click "Generate AI Study Guide" to summarize selling points.`,
+    );
   });
 }
 
@@ -194,7 +204,7 @@ async function generateStudyGuide(course: CourseDetail) {
     const updated = await trainingApi.generateStudyGuide(course.course_id);
     selectedCourse.value = updated;
     courses.value = await trainingApi.listCourses();
-    notice.value = "AI 已依据已发布手册完成核心卖点讲义提炼。";
+    notice.value = bi("AI 已依据已发布手册完成核心卖点讲义提炼。", "AI generated the study guide from published manuals.");
   }, { isAi: true });
 }
 
@@ -209,17 +219,22 @@ async function toggleCourseCompletion(course: CourseDetail) {
       progress,
     };
     courses.value = await trainingApi.listCourses();
-    notice.value = next ? "已标记为完成学习。" : "已取消完成标记。";
+    notice.value = next
+      ? bi("已标记为完成学习。", "Course marked as completed.")
+      : bi("已取消完成标记。", "Course completion cleared.");
   });
 }
 
 async function removeCourse(course: CourseDetail) {
-  if (!window.confirm(`确认删除课程「${course.title}」及其关联测验记录？此操作不可恢复。`)) return;
+  if (!window.confirm(bi(
+    `确认删除课程「${course.title}」及其关联测验记录？此操作不可恢复。`,
+    `Delete course "${course.title}" and its quizzes? This cannot be undone.`,
+  ))) return;
   await runAction(async () => {
     await trainingApi.deleteCourse(course.course_id);
     selectedCourse.value = null;
     await loadBasesAndCourses();
-    notice.value = `已删除课程「${course.title}」。`;
+    notice.value = bi(`已删除课程「${course.title}」。`, `Deleted course "${course.title}".`);
   });
 }
 
@@ -269,7 +284,7 @@ async function generateQuiz() {
     newQuizTitle.value = "";
     await loadQuizzes(quizCourseId.value);
     activeQuizId.value = created.quiz_id;
-    notice.value = `已从产品手册生成 ${created.question_count} 道随堂测验题。`;
+    notice.value = bi(`已从产品手册生成 ${created.question_count} 道随堂测验题。`, `Generated ${created.question_count} quiz question(s) from manuals.`);
   }, { isAi: true });
 }
 
@@ -291,17 +306,17 @@ async function submitAttempt() {
     quizzes.value = await trainingApi.listCourseQuizzes(quiz.course_id);
     attemptHistory.value = await trainingApi.listQuizAttempts(quiz.quiz_id);
     notice.value = result.passed
-      ? `测验得分 ${result.score} 分，恭喜通关！`
-      : `测验得分 ${result.score} 分，未达到 ${result.pass_score} 分通关线，请查看错题关联的手册原文后重考。`;
+      ? bi(`测验得分 ${result.score} 分，恭喜通关！`, `Scored ${result.score}. Passed!`)
+      : bi(`测验得分 ${result.score} 分，未达到 ${result.pass_score} 分通关线，请查看错题关联的手册原文后重考。`, `Scored ${result.score} (pass threshold: ${result.pass_score}). Review cited excerpts and retry.`);
   });
 }
 
 async function removeQuiz(quiz: QuizDetail) {
-  if (!window.confirm(`确认删除测验「${quiz.title}」？`)) return;
+  if (!window.confirm(bi(`确认删除测验「${quiz.title}」？`, `Delete quiz "${quiz.title}"?`))) return;
   await runAction(async () => {
     await trainingApi.deleteQuiz(quiz.quiz_id);
     await loadQuizzes(quizCourseId.value);
-    notice.value = "已删除测验。";
+    notice.value = bi("已删除测验。", "Quiz deleted.");
   });
 }
 
@@ -326,7 +341,7 @@ async function startSparring() {
     activeSpar.value = session;
     sparInput.value = "";
     await loadSparringList();
-    notice.value = "AI 客户已进入对话状态，请开始你的需求挖掘与推荐回应。";
+    notice.value = bi("AI 客户已进入对话状态，请开始你的需求挖掘与推荐回应。", "AI customer ready. Start discovery and product pitching.");
   }, { isAi: true });
 }
 
@@ -353,7 +368,7 @@ async function evaluateSparring() {
   await runAction(async () => {
     activeSpar.value = await trainingApi.evaluateSparringSession(session.session_id);
     await loadSparringList();
-    notice.value = "AI 陪练评估报告已生成，请查看得分与金牌示范话术。";
+    notice.value = bi("AI 陪练评估报告已生成，请查看得分与金牌示范话术。", "AI sparring evaluation complete. Review scores and gold scripts.");
   }, { isAi: true });
 }
 
@@ -362,7 +377,7 @@ async function removeSparring(sessionId: string) {
     await trainingApi.deleteSparringSession(sessionId);
     if (activeSpar.value?.session_id === sessionId) activeSpar.value = null;
     await loadSparringList();
-    notice.value = "已删除陪练记录。";
+    notice.value = bi("已删除陪练记录。", "Sparring session deleted.");
   });
 }
 
@@ -371,16 +386,16 @@ async function removeSparring(sessionId: string) {
 type KpiTone = "good" | "warn" | "low" | "neutral";
 
 function rateKpiMeta(rate: number): { tone: KpiTone; badge: string } {
-  if (rate >= 0.8) return { tone: "good", badge: "已达标" };
-  if (rate >= 0.5) return { tone: "warn", badge: "待跟进" };
-  return { tone: "low", badge: "偏低" };
+  if (rate >= 0.8) return { tone: "good", badge: bi("已达标", "On Track") };
+  if (rate >= 0.5) return { tone: "warn", badge: bi("待跟进", "Needs Focus") };
+  return { tone: "low", badge: bi("偏低", "Low") };
 }
 
 function scoreKpiMeta(score: number | null): { tone: KpiTone; badge: string } {
-  if (score === null) return { tone: "neutral", badge: "待积累" };
-  if (score >= 80) return { tone: "good", badge: "优秀" };
-  if (score >= 60) return { tone: "warn", badge: "待提升" };
-  return { tone: "low", badge: "偏低" };
+  if (score === null) return { tone: "neutral", badge: bi("待积累", "No Data") };
+  if (score >= 80) return { tone: "good", badge: bi("优秀", "Strong") };
+  if (score >= 60) return { tone: "warn", badge: bi("待提升", "Fair") };
+  return { tone: "low", badge: bi("偏低", "Low") };
 }
 
 function formatWeakTopics(topics: string[]): string[] {
@@ -552,35 +567,35 @@ onBeforeUnmount(() => {
       >
         <button class="training-tab" :class="{ active: activeTab === 'courses' }" role="tab"
           :aria-selected="activeTab === 'courses'" type="button" @click="switchTab('courses')">
-          <IconSchool :size="16" aria-hidden="true" /><span>新销售培训营</span>
+          <IconSchool :size="16" aria-hidden="true" /><span>{{ bi("新销售培训营", "Onboarding Courses") }}</span>
         </button>
         <button class="training-tab" :class="{ active: activeTab === 'quizzes' }" role="tab"
           :aria-selected="activeTab === 'quizzes'" type="button" @click="switchTab('quizzes')">
-          <IconTrophy :size="16" aria-hidden="true" /><span>随堂闯关测验</span>
+          <IconTrophy :size="16" aria-hidden="true" /><span>{{ bi("随堂闯关测验", "Quizzes") }}</span>
         </button>
         <button class="training-tab" :class="{ active: activeTab === 'sparring' }" role="tab"
           :aria-selected="activeTab === 'sparring'" type="button" @click="switchTab('sparring')">
-          <IconMessageChatbot :size="16" aria-hidden="true" /><span>AI 销售陪练室</span>
+          <IconMessageChatbot :size="16" aria-hidden="true" /><span>{{ bi("AI 销售陪练室", "AI Sparring") }}</span>
         </button>
         <button v-if="canManage" class="training-tab" :class="{ active: activeTab === 'dashboard' }" role="tab"
           :aria-selected="activeTab === 'dashboard'" type="button" @click="switchTab('dashboard')">
-          <IconChartBar :size="16" aria-hidden="true" /><span>培训与选型看板</span>
+          <IconChartBar :size="16" aria-hidden="true" /><span>{{ bi("培训与选型看板", "Training Dashboard") }}</span>
         </button>
       </div>
     </div>
 
     <p v-if="error" class="b1-error" role="alert">{{ error }}</p>
-    <p v-else-if="aiBusy" class="intro" role="status">正在调用 AI 模型结合已发布产品手册处理，请稍候…</p>
+    <p v-else-if="aiBusy" class="intro" role="status">{{ bi("正在调用 AI 模型结合已发布产品手册处理，请稍候…", "Processing with AI and published manuals…") }}</p>
     <p v-else-if="notice" class="feedback" role="status">{{ notice }}</p>
-    <p v-if="loading" class="intro" role="status">正在读取培训与知识库数据…</p>
+    <p v-if="loading" class="intro" role="status">{{ bi("正在读取培训与知识库数据…", "Loading training & KB data…") }}</p>
 
     <!-- 1. 新销售培训营 -->
     <template v-else-if="activeTab === 'courses'">
-      <section class="b2-panel training-courses-panel" aria-label="产品培训课程">
+      <section class="b2-panel training-courses-panel" :aria-label="bi('产品培训课程', 'Product Training Courses')">
         <header class="training-dash-header">
           <div class="training-dash-heading">
-            <h2>产品培训课程</h2>
-            <p class="muted">直接绑定知识库已发布产品手册与课件，由 AI 自动提炼核心卖点与选型红线。</p>
+            <h2>{{ bi("产品培训课程", "Product Training Courses") }}</h2>
+            <p class="muted">{{ bi("直接绑定知识库已发布产品手册与课件，由 AI 自动提炼核心卖点与选型红线。", "Bind published KB manuals so AI summarizes key selling points and red-lines.") }}</p>
           </div>
           <div class="training-dash-controls">
             <button
@@ -591,7 +606,7 @@ onBeforeUnmount(() => {
               @click="showCreateCourse = !showCreateCourse; if (showCreateCourse) void loadDocsForCreateCourse(courseKbId)"
             >
               <IconPlus :size="15" aria-hidden="true" />
-              <span>{{ showCreateCourse ? "收起表单" : "新建培训课程" }}</span>
+              <span>{{ showCreateCourse ? bi("收起表单", "Collapse Form") : bi("新建培训课程", "New Course") }}</span>
             </button>
             <button
               class="text-button training-refresh-btn"
@@ -601,7 +616,7 @@ onBeforeUnmount(() => {
               @click="refreshCourses"
             >
               <IconRefresh :size="15" :class="{ 'is-spinning': coursesRefreshing }" aria-hidden="true" />
-              <span>{{ coursesRefreshing ? "刷新中…" : "刷新" }}</span>
+              <span>{{ coursesRefreshing ? bi("刷新中…", "Refreshing…") : bi("刷新", "Refresh") }}</span>
             </button>
           </div>
         </header>
@@ -609,11 +624,11 @@ onBeforeUnmount(() => {
         <form v-if="canManage && showCreateCourse" class="training-create-box" @submit.prevent="createCourse">
           <div class="library-fields">
             <label class="form-field">
-              <span>课程名称</span>
-              <input v-model.trim="courseTitle" maxlength="120" required :disabled="busy" placeholder="如：工控整机核心卖点与选型必修课" />
+              <span>{{ bi("课程名称", "Course Title") }}</span>
+              <input v-model.trim="courseTitle" maxlength="120" required :disabled="busy" :placeholder="bi('如：工控整机核心卖点与选型必修课', 'e.g. IPC Core Selling Points')" />
             </label>
             <label class="form-field">
-              <span>关联知识库</span>
+              <span>{{ bi("关联知识库", "Knowledge Base") }}</span>
               <select v-model="courseKbId" :disabled="busy">
                 <option v-for="kb in bases" :key="kb.knowledge_base_id" :value="kb.knowledge_base_id">
                   {{ kb.name }}
@@ -622,12 +637,12 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <label class="form-field">
-            <span>课程简介</span>
-            <input v-model.trim="courseDescription" maxlength="1000" :disabled="busy" placeholder="说明面向哪类销售、重点掌握哪些型号与应用场景" />
+            <span>{{ bi("课程简介", "Description") }}</span>
+            <input v-model.trim="courseDescription" maxlength="1000" :disabled="busy" :placeholder="bi('说明面向哪类销售、重点掌握哪些型号与应用场景', 'Target audience, key models & use cases')" />
           </label>
           <div class="training-doc-picker">
-            <span class="muted">限定资料范围（不勾选则默认关联该知识库全部已发布资料）：</span>
-            <p v-if="!publishedCourseDocs.length" class="muted">当前知识库暂无已发布资料，请先到「资料库」发布文档。</p>
+            <span class="muted">{{ bi("限定资料范围（不勾选则默认关联该知识库全部已发布资料）：", "Scope documents (leave unchecked to include all published docs in KB):") }}</span>
+            <p v-if="!publishedCourseDocs.length" class="muted">{{ bi("当前知识库暂无已发布资料，请先到「资料库」发布文档。", "No published docs in this KB yet. Publish under Knowledge Library.") }}</p>
             <div v-else class="training-doc-checks">
               <label v-for="doc in publishedCourseDocs" :key="doc.document_id + '/' + doc.version" class="training-check-item">
                 <input v-model="selectedDocKeys" type="checkbox" :value="doc.document_id + '::' + doc.version" :disabled="busy" />
@@ -638,21 +653,21 @@ onBeforeUnmount(() => {
           <div class="b2-actions">
             <label class="training-check-item">
               <input v-model="courseRequired" type="checkbox" :disabled="busy" />
-              <span>设为新销售必修课</span>
+              <span>{{ bi("设为新销售必修课", "Mark as Required") }}</span>
             </label>
-            <button class="primary-button" type="submit" :disabled="busy || !courseTitle.trim()">保存课程</button>
+            <button class="primary-button" type="submit" :disabled="busy || !courseTitle.trim()">{{ bi("保存课程", "Save Course") }}</button>
           </div>
         </form>
 
         <p v-if="!courses.length" class="intro">
-          {{ canManage ? "暂无培训课程，点击上方「新建培训课程」绑定知识库即可开课。" : "管理员暂未发布培训课程，可先前往「AI 销售陪练室」进行实战练习。" }}
+          {{ canManage ? bi("暂无培训课程，点击上方「新建培训课程」绑定知识库即可开课。", "No courses yet. Click \"New Course\" to create one.") : bi("管理员暂未发布培训课程，可先前往「AI 销售陪练室」进行实战练习。", "No published courses yet. Practice in AI Sparring first.") }}
         </p>
 
         <div v-else class="training-courses-split">
-          <aside class="training-course-aside" aria-label="课程目录">
+          <aside class="training-course-aside" :aria-label="bi('课程目录', 'Course Catalog')">
             <div class="training-aside-head">
-              <span class="training-aside-label">课程目录</span>
-              <span class="training-aside-count">{{ courses.length }} 门</span>
+              <span class="training-aside-label">{{ bi("课程目录", "Courses") }}</span>
+              <span class="training-aside-count">{{ bi(`${courses.length} 门`, `${courses.length}`) }}</span>
             </div>
             <ul class="training-course-list">
               <li v-for="item in courses" :key="item.course_id">
@@ -666,25 +681,25 @@ onBeforeUnmount(() => {
                   <div class="training-course-card-head">
                     <strong class="training-course-title">{{ item.title }}</strong>
                     <span class="training-course-status" :class="item.completed ? 'is-done' : (item.required ? 'is-req' : 'is-opt')">
-                      {{ item.completed ? "已学完" : (item.required ? "必修" : "选修") }}
+                      {{ item.completed ? bi("已学完", "Done") : (item.required ? bi("必修", "Required") : bi("选修", "Optional")) }}
                     </span>
                   </div>
                   <p class="training-course-kb">{{ item.knowledge_base_name }}</p>
                   <div class="training-course-stats">
-                    <span>{{ item.document_count }} 份资料</span>
+                    <span>{{ bi(`${item.document_count} 份资料`, `${item.document_count} doc(s)`) }}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{{ item.quiz_count }} 套测验</span>
+                    <span>{{ bi(`${item.quiz_count} 套测验`, `${item.quiz_count} quiz(zes)`) }}</span>
                   </div>
                 </button>
               </li>
             </ul>
           </aside>
 
-          <article v-if="selectedCourse" class="training-course-detail" aria-label="课程详情与导学讲义">
+          <article v-if="selectedCourse" class="training-course-detail" :aria-label="bi('课程详情与导学讲义', 'Course Detail & Guide')">
             <header class="training-detail-header">
               <div class="training-detail-title-group">
                 <h3>{{ selectedCourse.title }}</h3>
-                <p class="muted">{{ selectedCourse.knowledge_base_name }} · {{ selectedCourse.description || "暂无课程简介" }}</p>
+                <p class="muted">{{ selectedCourse.knowledge_base_name }} · {{ selectedCourse.description || bi("暂无课程简介", "No description") }}</p>
               </div>
 
               <div class="training-detail-actions">
@@ -695,7 +710,7 @@ onBeforeUnmount(() => {
                     :disabled="busy"
                     @click="quizCourseId = selectedCourse.course_id; switchTab('quizzes')"
                   >
-                    <span>前往随堂测验</span>
+                    <span>{{ bi("前往随堂测验", "Take Quiz") }}</span>
                     <IconArrowRight :size="15" aria-hidden="true" />
                   </button>
                   <button
@@ -706,7 +721,7 @@ onBeforeUnmount(() => {
                     @click="toggleCourseCompletion(selectedCourse)"
                   >
                     <IconCheck :size="15" aria-hidden="true" />
-                    <span>{{ selectedCourse.progress.completed ? "已完成学习" : "标记为已学完" }}</span>
+                    <span>{{ selectedCourse.progress.completed ? bi("已完成学习", "Completed") : bi("标记为已学完", "Mark Completed") }}</span>
                   </button>
                   <button
                     v-if="canManage"
@@ -716,7 +731,7 @@ onBeforeUnmount(() => {
                     @click="generateStudyGuide(selectedCourse)"
                   >
                     <IconSparkles :size="15" aria-hidden="true" />
-                    <span>{{ selectedCourse.study_guide ? "重新生成 AI 讲义" : "AI 提炼卖点讲义" }}</span>
+                    <span>{{ selectedCourse.study_guide ? bi("重新生成 AI 讲义", "Regenerate Guide") : bi("AI 提炼卖点讲义", "Generate AI Guide") }}</span>
                   </button>
                 </div>
 
@@ -728,22 +743,23 @@ onBeforeUnmount(() => {
                     @click="removeCourse(selectedCourse)"
                   >
                     <IconTrash :size="15" aria-hidden="true" />
-                    <span>删除</span>
+                    <span>{{ bi("删除", "Delete") }}</span>
                   </button>
                 </div>
               </div>
             </header>
 
-            <section class="training-attachments-block" aria-label="关联产品手册与课件">
-              <h4 class="training-detail-subtitle">关联产品手册与课件</h4>
-              <p v-if="!selectedCourse.bound_documents.length" class="muted">当前关联知识库下暂无已发布文档。</p>
+            <section class="training-attachments-block" :aria-label="bi('关联产品手册与课件', 'Linked Manuals')">
+              <h4 class="training-detail-subtitle">{{ bi("关联产品手册与课件", "Linked Manuals & Materials") }}</h4>
+              <p v-if="!selectedCourse.bound_documents.length" class="muted">{{ bi("当前关联知识库下暂无可访问的已发布文档。", "No accessible published documents for this course.") }}</p>
               <div v-else class="training-attachment-list">
                 <button
                   v-for="doc in selectedCourse.bound_documents"
                   :key="doc.document_id + '/' + doc.version"
                   class="training-attachment-card"
                   type="button"
-                  :disabled="busy"
+                  :disabled="busy || !canDownloadManuals"
+                  :title="!canDownloadManuals ? t('chat.manualPermissionDenied') : undefined"
                   @click="downloadBoundDoc(doc)"
                 >
                   <span class="training-attachment-icon">
@@ -751,7 +767,9 @@ onBeforeUnmount(() => {
                   </span>
                   <span class="training-attachment-info">
                     <strong class="training-attachment-name">{{ doc.filename || doc.document_id }}</strong>
-                    <span class="training-attachment-meta">版本 {{ doc.version }} · 点击下载原件</span>
+                    <span class="training-attachment-meta">
+                      {{ bi(`版本 ${doc.version}`, `Version ${doc.version}`) }} · {{ canDownloadManuals ? bi("点击下载原件", "Click to download") : t("chat.manualPermissionDenied") }}
+                    </span>
                   </span>
                   <span class="training-attachment-dl">
                     <IconDownload :size="15" aria-hidden="true" />
@@ -761,29 +779,29 @@ onBeforeUnmount(() => {
             </section>
 
             <div v-if="selectedCourse.study_guide" class="training-guide-grid">
-              <section class="training-guide-card training-guide-full is-overview" aria-label="核心价值定位">
-                <h4 class="training-detail-subtitle">核心价值定位</h4>
+              <section class="training-guide-card training-guide-full is-overview" :aria-label="bi('核心价值定位', 'Core Value Proposition')">
+                <h4 class="training-detail-subtitle">{{ bi("核心价值定位", "Core Value Proposition") }}</h4>
                 <p class="training-guide-overview-text">{{ selectedCourse.study_guide.summary }}</p>
               </section>
 
-              <section class="training-guide-card" aria-label="核心卖点提炼">
-                <h4 class="training-detail-subtitle">核心卖点提炼</h4>
+              <section class="training-guide-card" :aria-label="bi('核心卖点提炼', 'Key Selling Points')">
+                <h4 class="training-detail-subtitle">{{ bi("核心卖点提炼", "Key Selling Points") }}</h4>
                 <ul class="training-guide-list">
                   <li v-for="(pt, idx) in selectedCourse.study_guide.key_selling_points" :key="idx">{{ pt }}</li>
                 </ul>
               </section>
 
-              <section class="training-guide-card" aria-label="典型适用场景">
-                <h4 class="training-detail-subtitle">典型适用场景</h4>
+              <section class="training-guide-card" :aria-label="bi('典型适用场景', 'Typical Scenarios')">
+                <h4 class="training-detail-subtitle">{{ bi("典型适用场景", "Typical Scenarios") }}</h4>
                 <ul class="training-guide-list">
                   <li v-for="(sc, idx) in selectedCourse.study_guide.typical_scenarios" :key="idx">{{ sc }}</li>
                 </ul>
               </section>
 
-              <section class="training-guide-card training-guide-full is-redline" aria-label="选型红线与注意事项">
+              <section class="training-guide-card training-guide-full is-redline" :aria-label="bi('选型红线与注意事项', 'Selection Red-Lines')">
                 <h4 class="training-detail-subtitle training-redline-title">
                   <IconAlertTriangle :size="16" aria-hidden="true" />
-                  <span>选型红线与注意事项</span>
+                  <span>{{ bi("选型红线与注意事项", "Selection Red-Lines & Caveats") }}</span>
                 </h4>
                 <ul class="training-guide-list">
                   <li v-for="(rl, idx) in selectedCourse.study_guide.red_lines" :key="idx">{{ rl }}</li>
@@ -793,11 +811,11 @@ onBeforeUnmount(() => {
               <section
                 v-if="selectedCourse.study_guide.citations.length"
                 class="training-citations-block training-guide-full"
-                aria-label="手册原文引用依据"
+                :aria-label="bi('手册原文引用依据', 'Manual Citations')"
               >
                 <div class="training-citations-head">
-                  <h4 class="training-detail-subtitle">手册原文引用依据</h4>
-                  <span class="muted">共 {{ selectedCourse.study_guide.citations.length }} 条来源</span>
+                  <h4 class="training-detail-subtitle">{{ bi("手册原文引用依据", "Manual Citations") }}</h4>
+                  <span class="muted">{{ bi(`共 ${selectedCourse.study_guide.citations.length} 条来源`, `${selectedCourse.study_guide.citations.length} source(s)`) }}</span>
                 </div>
                 <ul class="training-citation-list">
                   <li
@@ -822,13 +840,13 @@ onBeforeUnmount(() => {
                   <IconChevronDown v-else :size="15" aria-hidden="true" />
                   <span>
                     {{ citationsExpanded
-                      ? "收起部分引用"
-                      : `展开全部 ${selectedCourse.study_guide.citations.length} 条原文引用` }}
+                      ? bi("收起部分引用", "Show Fewer Citations")
+                      : bi(`展开全部 ${selectedCourse.study_guide.citations.length} 条原文引用`, `Show All ${selectedCourse.study_guide.citations.length} Citations`) }}
                   </span>
                 </button>
               </section>
             </div>
-            <p v-else class="intro">尚未生成 AI 卖点导学讲义。{{ canManage ? "点击上方「AI 提炼卖点讲义」自动生成。" : "可直接下载上方原件资料学习。" }}</p>
+            <p v-else class="intro">{{ bi("尚未生成 AI 卖点导学讲义。", "No AI study guide yet. ") }}{{ canManage ? bi("点击上方「AI 提炼卖点讲义」自动生成。", "Click \"Generate AI Guide\" above.") : bi("可直接下载上方原件资料学习。", "Download manuals above to review.") }}</p>
           </article>
         </div>
       </section>
@@ -839,11 +857,11 @@ onBeforeUnmount(() => {
       <section class="b2-panel">
         <div class="section-heading">
           <div>
-            <h2>随堂闯关测验</h2>
-            <p class="muted">题目严格源自绑定产品手册片段；答错后即时展示对应产品手册出处与原文。</p>
+            <h2>{{ bi("随堂闯关测验", "Knowledge Quizzes") }}</h2>
+            <p class="muted">{{ bi("题目严格源自绑定产品手册片段；答错后即时展示对应产品手册出处与原文。", "Questions are strictly grounded in bound manuals with instant source explanations.") }}</p>
           </div>
           <label class="form-field training-inline-select">
-            <span>选择课程</span>
+            <span>{{ bi("选择课程", "Select Course") }}</span>
             <select v-model="quizCourseId" :disabled="busy || !courses.length">
               <option v-for="c in courses" :key="c.course_id" :value="c.course_id">{{ c.title }}</option>
             </select>
@@ -853,33 +871,33 @@ onBeforeUnmount(() => {
         <form v-if="canManage && quizCourseId" class="training-create-box" @submit.prevent="generateQuiz">
           <div class="library-filters">
             <label class="form-field">
-              <span>测验名称（可选）</span>
-              <input v-model.trim="newQuizTitle" maxlength="120" :disabled="busy" placeholder="默认按课程名称自动命名" />
+              <span>{{ bi("测验名称（可选）", "Quiz Title (Optional)") }}</span>
+              <input v-model.trim="newQuizTitle" maxlength="120" :disabled="busy" :placeholder="bi('默认按课程名称自动命名', 'Auto-named after course')" />
             </label>
             <label class="form-field">
-              <span>题目数量</span>
+              <span>{{ bi("题目数量", "Questions") }}</span>
               <select v-model.number="newQuizCount" :disabled="busy">
-                <option :value="3">3 题（快速测）</option>
-                <option :value="5">5 题（标准测）</option>
-                <option :value="8">8 题（强化测）</option>
+                <option :value="3">{{ bi("3 题（快速测）", "3 Questions (Quick)") }}</option>
+                <option :value="5">{{ bi("5 题（标准测）", "5 Questions (Standard)") }}</option>
+                <option :value="8">{{ bi("8 题（强化测）", "8 Questions (Deep)") }}</option>
               </select>
             </label>
             <label class="form-field">
-              <span>通关分数线</span>
+              <span>{{ bi("通关分数线", "Pass Score") }}</span>
               <select v-model.number="newQuizPassScore" :disabled="busy">
-                <option :value="60">60 分及格</option>
-                <option :value="80">80 分通关</option>
-                <option :value="100">100 分满分</option>
+                <option :value="60">{{ bi("60 分及格", "60") }}</option>
+                <option :value="80">{{ bi("80 分通关", "80") }}</option>
+                <option :value="100">{{ bi("100 分满分", "100") }}</option>
               </select>
             </label>
           </div>
           <button class="primary-button" type="submit" :disabled="busy">
-            <IconSparkles :size="16" aria-hidden="true" /> AI 基于手册生成随堂测验
+            <IconSparkles :size="16" aria-hidden="true" /> {{ bi("AI 基于手册生成随堂测验", "Generate Quiz with AI") }}
           </button>
         </form>
 
-        <p v-if="!courses.length" class="intro">请先在「新销售培训营」创建并关联知识库课程。</p>
-        <p v-else-if="!quizzes.length" class="intro">当前课程暂无随堂测验。{{ canManage ? "可使用上方按钮让 AI 基于手册生成。" : "请联系管理员出题。" }}</p>
+        <p v-if="!courses.length" class="intro">{{ bi("请先在「新销售培训营」创建并关联知识库课程。", "Create a course under Onboarding Courses first.") }}</p>
+        <p v-else-if="!quizzes.length" class="intro">{{ bi("当前课程暂无随堂测验。", "No quizzes for this course yet. ") }}{{ canManage ? bi("可使用上方按钮让 AI 基于手册生成。", "Generate one with AI above.") : bi("请联系管理员出题。", "Contact an admin to add quizzes.") }}</p>
 
         <div v-else class="training-split">
           <ul class="training-course-list">
@@ -889,10 +907,10 @@ onBeforeUnmount(() => {
                 <div class="workspace-row-title">
                   <strong>{{ q.title }}</strong>
                   <span class="outcome" :class="q.passed ? 'pass' : 'unknown'">
-                    {{ q.passed ? "已通关" : `通关线 ${q.pass_score} 分` }}
+                    {{ q.passed ? bi("已通关", "Passed") : bi(`通关线 ${q.pass_score} 分`, `Pass >= ${q.pass_score}`) }}
                   </span>
                 </div>
-                <p class="muted">{{ q.question_count }} 题 · {{ q.best_score !== null ? `最高 ${q.best_score} 分` : "未作答" }}</p>
+                <p class="muted">{{ bi(`${q.question_count} 题`, `${q.question_count} Qs`) }} · {{ q.best_score !== null ? bi(`最高 ${q.best_score} 分`, `Best: ${q.best_score}`) : bi("未作答", "Not Attempted") }}</p>
               </button>
             </li>
           </ul>
@@ -901,11 +919,11 @@ onBeforeUnmount(() => {
             <div class="section-heading">
               <div>
                 <h3>{{ activeQuiz.title }}</h3>
-                <p class="muted">共 {{ activeQuiz.question_count }} 题 · 及格线 {{ activeQuiz.pass_score }} 分</p>
+                <p class="muted">{{ bi(`共 ${activeQuiz.question_count} 题 · 及格线 ${activeQuiz.pass_score} 分`, `${activeQuiz.question_count} questions · Pass >= ${activeQuiz.pass_score}`) }}</p>
               </div>
               <button v-if="canManage" class="text-button destructive-button" type="button" :disabled="busy"
                 @click="removeQuiz(activeQuiz)">
-                <IconTrash :size="15" aria-hidden="true" /> 删除测验
+                <IconTrash :size="15" aria-hidden="true" /> {{ bi("删除测验", "Delete Quiz") }}
               </button>
             </div>
 
@@ -922,32 +940,32 @@ onBeforeUnmount(() => {
               <div class="b2-actions">
                 <button class="primary-button" type="submit"
                   :disabled="busy || Object.keys(quizAnswers).length < activeQuiz.questions.length">
-                  提交答卷并自动批改
+                  {{ bi("提交答卷并自动批改", "Submit & Grade") }}
                 </button>
               </div>
             </form>
 
             <div v-if="latestAttempt" class="training-review-panel">
               <div class="section-heading">
-                <h3>本次成绩：{{ latestAttempt.score }} 分（{{ latestAttempt.correct_count }}/{{ latestAttempt.total_questions }} 正确）</h3>
+                <h3>{{ bi(`本次成绩：${latestAttempt.score} 分（${latestAttempt.correct_count}/${latestAttempt.total_questions} 正确）`, `Score: ${latestAttempt.score} (${latestAttempt.correct_count}/${latestAttempt.total_questions} correct)`) }}</h3>
                 <span class="outcome" :class="latestAttempt.passed ? 'pass' : 'fail'">
-                  {{ latestAttempt.passed ? "已通关" : "未达通关线" }}
+                  {{ latestAttempt.passed ? bi("已通关", "Passed") : bi("未达通关线", "Not Passed") }}
                 </span>
               </div>
               <ul class="training-review-list">
                 <li v-for="(rev, idx) in latestAttempt.reviews" :key="rev.question_id"
                   class="training-review-item" :class="rev.is_correct ? 'is-pass' : 'is-fail'">
                   <div class="workspace-row-title">
-                    <strong>第 {{ idx + 1 }} 题：{{ rev.stem }}</strong>
-                    <span class="outcome" :class="rev.is_correct ? 'pass' : 'fail'">{{ rev.is_correct ? "正确" : "待纠正" }}</span>
+                    <strong>{{ bi(`第 ${idx + 1} 题`, `Q${idx + 1}`) }}：{{ rev.stem }}</strong>
+                    <span class="outcome" :class="rev.is_correct ? 'pass' : 'fail'">{{ rev.is_correct ? bi("正确", "Correct") : bi("待纠正", "Incorrect") }}</span>
                   </div>
                   <p class="muted">
-                    你的选择：{{ rev.selected_index !== null ? String.fromCharCode(65 + rev.selected_index) : "未选" }} ·
-                    正确答案：{{ String.fromCharCode(65 + rev.correct_index) }}
+                    {{ bi("你的选择：", "Your answer: ") }}{{ rev.selected_index !== null ? String.fromCharCode(65 + rev.selected_index) : bi("未选", "None") }} ·
+                    {{ bi("正确答案：", "Correct: ") }}{{ String.fromCharCode(65 + rev.correct_index) }}
                   </p>
                   <p>{{ rev.explanation }}</p>
                   <div class="training-source-box">
-                    <strong>依据手册：《{{ rev.source_filename }}》（{{ rev.source_locator }}）</strong>
+                    <strong>{{ bi(`依据手册：《${rev.source_filename}》（${rev.source_locator}）`, `Source: ${rev.source_filename} (${rev.source_locator})`) }}</strong>
                     <p class="muted">{{ rev.source_excerpt }}</p>
                   </div>
                 </li>
@@ -955,11 +973,11 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-else-if="attemptHistory.length" class="training-section-block">
-              <h4>最近作答记录</h4>
+              <h4>{{ bi("最近作答记录", "Recent Attempts") }}</h4>
               <ul class="training-history-list">
                 <li v-for="att in attemptHistory.slice(0, 5)" :key="att.attempt_id" class="muted">
-                  {{ new Date(att.submitted_at).toLocaleString("zh-CN") }} · {{ att.score }} 分 ·
-                  {{ att.passed ? "通关" : "未通过" }}（对 {{ att.correct_count }}/{{ att.total_questions }} 题）
+                  {{ formatDateTime(att.submitted_at) }} · {{ bi(`${att.score} 分`, `${att.score} pts`) }} ·
+                  {{ att.passed ? bi("通关", "Passed") : bi("未通过", "Failed") }}（{{ bi(`对 ${att.correct_count}/${att.total_questions} 题`, `${att.correct_count}/${att.total_questions} correct`) }}）
                 </li>
               </ul>
             </div>
@@ -973,71 +991,71 @@ onBeforeUnmount(() => {
       <section class="b2-panel">
         <div class="section-heading">
           <div>
-            <h2>AI 销售陪练室</h2>
-            <p class="muted">AI 模拟真实客户挖需与技术异议，结束后对照产品手册原文给出 4 维评分与金牌示范话术。</p>
+            <h2>{{ bi("AI 销售陪练室", "AI Sales Sparring") }}</h2>
+            <p class="muted">{{ bi("AI 模拟真实客户挖需与技术异议，结束后对照产品手册原文给出 4 维评分与金牌示范话术。", "Practice customer discovery & objection handling with AI roleplay and cited feedback.") }}</p>
           </div>
         </div>
 
         <form class="training-create-box" @submit.prevent="startSparring">
           <div class="library-filters">
             <label class="form-field">
-              <span>演练知识库</span>
+              <span>{{ bi("演练知识库", "Knowledge Base") }}</span>
               <select v-model="sparKbId" :disabled="busy">
                 <option v-for="kb in bases" :key="kb.knowledge_base_id" :value="kb.knowledge_base_id">{{ kb.name }}</option>
               </select>
             </label>
             <label class="form-field">
-              <span>对练场景</span>
+              <span>{{ bi("对练场景", "Scenario") }}</span>
               <select v-model="sparScenario" :disabled="busy">
-                <option value="vague_discovery">模糊需求挖需</option>
-                <option value="tech_objection">技术参数异议攻防</option>
-                <option value="custom_persona">自定义客户画像</option>
+                <option value="vague_discovery">{{ scenarioLabels.vague_discovery }}</option>
+                <option value="tech_objection">{{ scenarioLabels.tech_objection }}</option>
+                <option value="custom_persona">{{ scenarioLabels.custom_persona }}</option>
               </select>
             </label>
             <label class="form-field">
-              <span>对话轮数上限</span>
+              <span>{{ bi("对话轮数上限", "Max Turns") }}</span>
               <select v-model.number="sparMaxTurns" :disabled="busy">
-                <option :value="3">3 轮快练</option>
-                <option :value="5">5 轮标准</option>
-                <option :value="6">6 轮深度</option>
+                <option :value="3">{{ bi("3 轮快练", "3 Turns (Quick)") }}</option>
+                <option :value="5">{{ bi("5 轮标准", "5 Turns (Standard)") }}</option>
+                <option :value="6">{{ bi("6 轮深度", "6 Turns (Deep)") }}</option>
               </select>
             </label>
           </div>
           <div class="library-fields">
             <label class="form-field">
-              <span>关联课程（可选）</span>
+              <span>{{ bi("关联课程（可选）", "Linked Course (Optional)") }}</span>
               <select v-model="sparCourseId" :disabled="busy">
-                <option value="">不限定（使用整个知识库）</option>
+                <option value="">{{ bi("不限定（使用整个知识库）", "Any (Entire KB)") }}</option>
                 <option v-for="c in sparCourseOptions" :key="c.course_id" :value="c.course_id">{{ c.title }}</option>
               </select>
             </label>
             <label v-if="sparScenario === 'custom_persona'" class="form-field">
-              <span>自定义客户背景与难点</span>
+              <span>{{ bi("自定义客户背景与难点", "Custom Persona & Pain Points") }}</span>
               <input v-model.trim="sparPersona" maxlength="400" required :disabled="busy"
-                placeholder="如：预算紧张的新能源电池厂设备经理，担心散热和价格" />
+                :placeholder="bi('如：预算紧张的新能源电池厂设备经理，担心散热和价格', 'e.g. Budget-tight EV battery plant manager worried about thermal limits')" />
             </label>
           </div>
           <button class="primary-button" type="submit" :disabled="busy">
-            <IconMessageChatbot :size="16" aria-hidden="true" /> 开启新陪练回合
+            <IconMessageChatbot :size="16" aria-hidden="true" /> {{ bi("开启新陪练回合", "Start New Sparring Session") }}
           </button>
         </form>
 
         <div class="training-split">
           <ul class="training-course-list">
-            <li v-if="!sparSessions.length" class="muted">暂无陪练历史，可在上方发起第一场陪练。</li>
+            <li v-if="!sparSessions.length" class="muted">{{ bi("暂无陪练历史，可在上方发起第一场陪练。", "No sparring history yet. Start a session above.") }}</li>
             <li v-for="s in sparSessions" :key="s.session_id">
               <div class="training-course-card" :class="{ selected: activeSpar?.session_id === s.session_id }">
                 <button class="training-card-trigger" type="button" :disabled="busy" @click="openSparring(s.session_id)">
                   <div class="workspace-row-title">
                     <strong>{{ scenarioLabels[s.scenario_type] }}</strong>
                     <span class="outcome" :class="s.status === 'evaluated' ? 'pass' : 'unknown'">
-                      {{ s.total_score !== null ? `${s.total_score} 分` : `${s.sales_turn_count}/${s.max_turns} 轮` }}
+                      {{ s.total_score !== null ? bi(`${s.total_score} 分`, `${s.total_score} pts`) : bi(`${s.sales_turn_count}/${s.max_turns} 轮`, `${s.sales_turn_count}/${s.max_turns}`) }}
                     </span>
                   </div>
-                  <p class="muted">{{ s.knowledge_base_name }} · {{ new Date(s.updated_at).toLocaleString("zh-CN") }}</p>
+                  <p class="muted">{{ s.knowledge_base_name }} · {{ formatDateTime(s.updated_at) }}</p>
                 </button>
                 <button class="text-button destructive-button training-mini-del" type="button" :disabled="busy"
-                  aria-label="删除陪练记录" @click="removeSparring(s.session_id)">
+                  :aria-label="bi('删除陪练记录', 'Delete sparring session')" @click="removeSparring(s.session_id)">
                   <IconTrash :size="14" aria-hidden="true" />
                 </button>
               </div>
@@ -1048,17 +1066,17 @@ onBeforeUnmount(() => {
             <div class="section-heading">
               <div>
                 <h3>{{ scenarioLabels[activeSpar.scenario_type] }} · {{ activeSpar.knowledge_base_name }}</h3>
-                <p class="muted">客户画像：{{ activeSpar.customer_persona }}</p>
+                <p class="muted">{{ bi("客户画像：", "Customer Persona: ") }}{{ activeSpar.customer_persona }}</p>
               </div>
               <span class="outcome" :class="activeSpar.status === 'evaluated' ? 'pass' : 'unknown'">
-                {{ activeSpar.status === 'evaluated' ? "已评分" : `第 ${activeSpar.sales_turn_count}/${activeSpar.max_turns} 轮` }}
+                {{ activeSpar.status === 'evaluated' ? bi("已评分", "Evaluated") : bi(`第 ${activeSpar.sales_turn_count}/${activeSpar.max_turns} 轮`, `Turn ${activeSpar.sales_turn_count}/${activeSpar.max_turns}`) }}
               </span>
             </div>
 
             <div class="training-chat-box">
               <div v-for="turn in activeSpar.turns" :key="turn.sequence"
                 class="training-bubble" :class="turn.role === 'sales' ? 'is-sales' : 'is-customer'">
-                <span class="training-bubble-role">{{ turn.role === 'sales' ? "我（销售）" : "AI 客户" }}</span>
+                <span class="training-bubble-role">{{ turn.role === 'sales' ? bi("我（销售）", "You (Sales)") : bi("AI 客户", "AI Customer") }}</span>
                 <p>{{ turn.content }}</p>
               </div>
             </div>
@@ -1066,86 +1084,86 @@ onBeforeUnmount(() => {
             <form v-if="activeSpar.status === 'active'" class="training-spar-composer" @submit.prevent="sendSparringMessage">
               <textarea v-model.trim="sparInput" rows="3" maxlength="2000"
                 :disabled="busy || activeSpar.sales_turn_count >= activeSpar.max_turns"
-                :placeholder="activeSpar.sales_turn_count >= activeSpar.max_turns ? '已达到轮数上限，请点击右侧按钮生成评分报告' : '输入你的回复话术（建议先挖需再报核心参数）…'" />
+                :placeholder="activeSpar.sales_turn_count >= activeSpar.max_turns ? bi('已达到轮数上限，请点击右侧按钮生成评分报告', 'Max turns reached. Click evaluate to score.') : bi('输入你的回复话术（建议先挖需再报核心参数）…', 'Enter your sales pitch (discover needs before specs)…')" />
               <div class="b2-actions">
                 <button class="primary-button" type="submit"
                   :disabled="busy || !sparInput.trim() || activeSpar.sales_turn_count >= activeSpar.max_turns">
-                  <IconSend :size="15" aria-hidden="true" /> 发送回复
+                  <IconSend :size="15" aria-hidden="true" /> {{ bi("发送回复", "Send Reply") }}
                 </button>
                 <button class="text-button" type="button" :disabled="busy || activeSpar.sales_turn_count < 1"
                   @click="evaluateSparring">
-                  <IconSparkles :size="15" aria-hidden="true" /> 结束陪练并生成 AI 评分报告
+                  <IconSparkles :size="15" aria-hidden="true" /> {{ bi("结束陪练并生成 AI 评分报告", "End & Evaluate") }}
                 </button>
               </div>
             </form>
 
             <div v-if="activeSpar.evaluation" class="training-eval-panel">
               <div class="section-heading">
-                <h3>AI 实战评分报告</h3>
+                <h3>{{ bi("AI 实战评分报告", "AI Sparring Evaluation") }}</h3>
                 <strong class="training-total-score">{{ activeSpar.evaluation.total_score }} / 100</strong>
               </div>
               <div class="training-score-bars">
                 <div class="training-score-item">
-                  <span>参数准确性（手册对照）：<strong>{{ activeSpar.evaluation.parameter_accuracy }}</strong></span>
+                  <span>{{ bi("参数准确性（手册对照）：", "Spec Accuracy: ") }}<strong>{{ activeSpar.evaluation.parameter_accuracy }}</strong></span>
                   <div class="training-bar"><div :style="{ width: activeSpar.evaluation.parameter_accuracy + '%' }" /></div>
                 </div>
                 <div class="training-score-item">
-                  <span>需求挖掘完整度：<strong>{{ activeSpar.evaluation.discovery_completeness }}</strong></span>
+                  <span>{{ bi("需求挖掘完整度：", "Discovery Completeness: ") }}<strong>{{ activeSpar.evaluation.discovery_completeness }}</strong></span>
                   <div class="training-bar"><div :style="{ width: activeSpar.evaluation.discovery_completeness + '%' }" /></div>
                 </div>
                 <div class="training-score-item">
-                  <span>异议应对专业度：<strong>{{ activeSpar.evaluation.objection_handling }}</strong></span>
+                  <span>{{ bi("异议应对专业度：", "Objection Handling: ") }}<strong>{{ activeSpar.evaluation.objection_handling }}</strong></span>
                   <div class="training-bar"><div :style="{ width: activeSpar.evaluation.objection_handling + '%' }" /></div>
                 </div>
               </div>
               <div class="training-guide-grid">
                 <div class="training-guide-card">
-                  <h4>表现亮点</h4>
+                  <h4>{{ bi("表现亮点", "Strengths") }}</h4>
                   <ul>
                     <li v-for="(item, idx) in activeSpar.evaluation.strengths" :key="idx">{{ item }}</li>
                   </ul>
                 </div>
                 <div class="training-guide-card">
-                  <h4>薄弱点与改进建议</h4>
+                  <h4>{{ bi("薄弱点与改进建议", "Areas to Improve") }}</h4>
                   <ul>
                     <li v-for="(item, idx) in activeSpar.evaluation.weaknesses" :key="idx">{{ item }}</li>
                   </ul>
                 </div>
               </div>
               <div v-if="activeSpar.evaluation.gold_responses.length" class="training-section-block">
-                <h4>金牌示范话术</h4>
+                <h4>{{ bi("金牌示范话术", "Gold-Standard Scripts") }}</h4>
                 <div v-for="(gold, idx) in activeSpar.evaluation.gold_responses" :key="idx" class="training-source-box">
                   <strong>{{ gold.point }}</strong>
                   <p>{{ gold.recommended_reply }}</p>
-                  <p v-if="gold.source_filename" class="muted">引用：《{{ gold.source_filename }}》· {{ gold.source_locator }}</p>
+                  <p v-if="gold.source_filename" class="muted">{{ bi(`引用：《${gold.source_filename}》· ${gold.source_locator}`, `Ref: ${gold.source_filename} · ${gold.source_locator}`) }}</p>
                 </div>
               </div>
             </div>
           </div>
-          <p v-else class="intro">选择左侧已有陪练记录，或在上方创建新陪练回合。</p>
+          <p v-else class="intro">{{ bi("选择左侧已有陪练记录，或在上方创建新陪练回合。", "Select a sparring session on the left or start a new one above.") }}</p>
         </div>
       </section>
     </template>
 
     <!-- 4. 管理员：培训与选型看板 -->
     <template v-else-if="activeTab === 'dashboard' && canManage">
-      <section class="b2-panel training-dashboard-panel" aria-label="培训通关与选型洞察看板">
+      <section class="b2-panel training-dashboard-panel" :aria-label="bi('培训通关与选型洞察看板', 'Training & Insights Dashboard')">
         <header class="training-dash-header">
           <div class="training-dash-heading">
-            <h2>培训通关与选型洞察看板</h2>
-            <p class="muted">实时汇总销售团队必修课通关情况、AI 陪练能力短板及选型高频缺口。</p>
+            <h2>{{ bi("培训通关与选型洞察看板", "Training & Insights Dashboard") }}</h2>
+            <p class="muted">{{ bi("实时汇总销售团队必修课通关情况、AI 陪练能力短板及选型高频缺口。", "Live team course progress, sparring scores, and retrieval knowledge gaps.") }}</p>
           </div>
           <div class="training-dash-controls">
             <select
               v-model.number="dashboardDays"
               class="training-dash-select"
-              aria-label="选择选型洞察时间范围"
+              :aria-label="bi('选择选型洞察时间范围', 'Select insights window')"
               :disabled="busy || dashboardRefreshing"
               @change="refreshDashboard"
             >
-              <option :value="7">近 7 天选型洞察</option>
-              <option :value="30">近 30 天选型洞察</option>
-              <option :value="90">近 90 天选型洞察</option>
+              <option :value="7">{{ bi("近 7 天选型洞察", "Last 7 Days") }}</option>
+              <option :value="30">{{ bi("近 30 天选型洞察", "Last 30 Days") }}</option>
+              <option :value="90">{{ bi("近 90 天选型洞察", "Last 90 Days") }}</option>
             </select>
             <button
               class="text-button training-refresh-btn"
@@ -1155,25 +1173,25 @@ onBeforeUnmount(() => {
               @click="refreshDashboard"
             >
               <IconRefresh :size="15" :class="{ 'is-spinning': dashboardRefreshing }" aria-hidden="true" />
-              <span>{{ dashboardRefreshing ? "刷新中…" : "刷新数据" }}</span>
+              <span>{{ dashboardRefreshing ? bi("刷新中…", "Refreshing…") : bi("刷新数据", "Refresh") }}</span>
             </button>
           </div>
         </header>
 
         <template v-if="dashboard">
           <!-- 层2：核心数据指标卡 -->
-          <div class="training-kpi-grid" role="region" aria-label="核心运营指标">
+          <div class="training-kpi-grid" role="region" :aria-label="bi('核心运营指标', 'Key Metrics')">
             <article class="training-kpi-card is-neutral">
               <div class="training-kpi-head">
-                <span class="training-kpi-label">销售账号总数</span>
-                <span class="training-kpi-badge">团队规模</span>
+                <span class="training-kpi-label">{{ bi("销售账号总数", "Sales Accounts") }}</span>
+                <span class="training-kpi-badge">{{ bi("团队规模", "Team Size") }}</span>
               </div>
               <strong class="training-kpi-value">{{ dashboard.overview.total_sales_members }}</strong>
             </article>
 
             <article class="training-kpi-card" :class="'is-' + rateKpiMeta(dashboard.overview.avg_course_completion_rate).tone">
               <div class="training-kpi-head">
-                <span class="training-kpi-label">必修课平均完成率</span>
+                <span class="training-kpi-label">{{ bi("必修课平均完成率", "Avg Course Completion") }}</span>
                 <span class="training-kpi-badge">{{ rateKpiMeta(dashboard.overview.avg_course_completion_rate).badge }}</span>
               </div>
               <strong class="training-kpi-value">{{ Math.round(dashboard.overview.avg_course_completion_rate * 100) }}%</strong>
@@ -1181,7 +1199,7 @@ onBeforeUnmount(() => {
 
             <article class="training-kpi-card" :class="'is-' + rateKpiMeta(dashboard.overview.quiz_pass_rate).tone">
               <div class="training-kpi-head">
-                <span class="training-kpi-label">随堂测验平均通关率</span>
+                <span class="training-kpi-label">{{ bi("随堂测验平均通关率", "Avg Quiz Pass Rate") }}</span>
                 <span class="training-kpi-badge">{{ rateKpiMeta(dashboard.overview.quiz_pass_rate).badge }}</span>
               </div>
               <strong class="training-kpi-value">{{ Math.round(dashboard.overview.quiz_pass_rate * 100) }}%</strong>
@@ -1189,7 +1207,7 @@ onBeforeUnmount(() => {
 
             <article class="training-kpi-card" :class="'is-' + scoreKpiMeta(dashboard.overview.avg_sparring_score).tone">
               <div class="training-kpi-head">
-                <span class="training-kpi-label">AI 陪练平均得分</span>
+                <span class="training-kpi-label">{{ bi("AI 陪练平均得分", "Avg Sparring Score") }}</span>
                 <span class="training-kpi-badge">{{ scoreKpiMeta(dashboard.overview.avg_sparring_score).badge }}</span>
               </div>
               <strong class="training-kpi-value">{{ dashboard.overview.avg_sparring_score ?? "—" }}</strong>
@@ -1197,8 +1215,8 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- 层3：「成员学习与陪练进度」表格 -->
-          <section class="training-dash-section" aria-label="成员学习与陪练进度">
-            <h3 class="training-section-title">成员学习与陪练进度</h3>
+          <section class="training-dash-section" :aria-label="bi('成员学习与陪练进度', 'Member Progress')">
+            <h3 class="training-section-title">{{ bi("成员学习与陪练进度", "Member Progress") }}</h3>
             <div
               class="training-table-shell"
               :class="{ 'is-scrolled-left': tableScrolledLeft, 'has-scroll-right': tableCanScrollRight }"
@@ -1211,26 +1229,26 @@ onBeforeUnmount(() => {
                 <table class="training-table">
                   <thead>
                     <tr>
-                      <th scope="col" class="col-nowrap col-sticky">成员账号</th>
-                      <th scope="col" class="col-nowrap">角色</th>
-                      <th scope="col" class="col-nowrap">必修课完成</th>
-                      <th scope="col" class="col-nowrap">测验通过 / 均分</th>
-                      <th scope="col" class="col-nowrap">陪练次数 / 均分</th>
-                      <th scope="col" class="col-weak">高频薄弱项</th>
+                      <th scope="col" class="col-nowrap col-sticky">{{ bi("成员账号", "Username") }}</th>
+                      <th scope="col" class="col-nowrap">{{ bi("角色", "Role") }}</th>
+                      <th scope="col" class="col-nowrap">{{ bi("必修课完成", "Courses") }}</th>
+                      <th scope="col" class="col-nowrap">{{ bi("测验通过 / 均分", "Quizzes / Avg") }}</th>
+                      <th scope="col" class="col-nowrap">{{ bi("陪练次数 / 均分", "Sparring / Avg") }}</th>
+                      <th scope="col" class="col-weak">{{ bi("高频薄弱项", "Weak Topics") }}</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-for="m in dashboard.members" :key="m.user_id">
                       <td class="col-nowrap col-sticky"><strong>{{ m.username }}</strong></td>
-                      <td class="col-nowrap">{{ m.role === 'admin' ? '管理员' : (m.role === 'sales' ? '销售' : '只读') }}</td>
+                      <td class="col-nowrap">{{ m.role === 'admin' ? bi('管理员', 'Admin') : (m.role === 'sales' ? bi('销售', 'Sales') : bi('只读', 'Viewer')) }}</td>
                       <td class="col-nowrap">{{ m.completed_courses }} / {{ m.total_required_courses }}（{{ Math.round(m.completion_rate * 100) }}%）</td>
-                      <td class="col-nowrap">{{ m.passed_quizzes }} 门 / {{ m.best_avg_quiz_score ?? "—" }} 分</td>
-                      <td class="col-nowrap">{{ m.sparring_sessions }} 次 / {{ m.avg_sparring_score ?? "—" }} 分</td>
+                      <td class="col-nowrap">{{ bi(`${m.passed_quizzes} 门`, `${m.passed_quizzes}`) }} / {{ m.best_avg_quiz_score ?? "—" }}{{ bi(" 分", "") }}</td>
+                      <td class="col-nowrap">{{ bi(`${m.sparring_sessions} 次`, `${m.sparring_sessions}`) }} / {{ m.avg_sparring_score ?? "—" }}{{ bi(" 分", "") }}</td>
                       <td class="col-weak">
                         <ul v-if="formatWeakTopics(m.weak_topics).length" class="training-weak-list">
                           <li v-for="(topic, idx) in formatWeakTopics(m.weak_topics)" :key="idx">{{ topic }}</li>
                         </ul>
-                        <span v-else class="muted">暂无</span>
+                        <span v-else class="muted">{{ bi("暂无", "None") }}</span>
                       </td>
                     </tr>
                   </tbody>
@@ -1241,39 +1259,39 @@ onBeforeUnmount(() => {
 
           <!-- 层4：底部双区选型洞察 -->
           <div class="training-insights-grid">
-            <section class="training-insight-card" aria-label="高频选型需求 Top">
+            <section class="training-insight-card" :aria-label="bi('高频选型需求 Top', 'Top Selection Queries')">
               <div class="training-insight-head">
-                <h3 class="training-section-title">高频选型需求 Top</h3>
+                <h3 class="training-section-title">{{ bi("高频选型需求 Top", "Top Selection Queries") }}</h3>
                 <span class="training-insight-summary">
-                  近 {{ dashboard.retrieval_insights.window_days }} 天共 {{ dashboard.retrieval_insights.total_queries }} 次
+                  {{ bi(`近 ${dashboard.retrieval_insights.window_days} 天共 ${dashboard.retrieval_insights.total_queries} 次`, `${dashboard.retrieval_insights.total_queries} queries / ${dashboard.retrieval_insights.window_days}d`) }}
                 </span>
               </div>
-              <p v-if="!dashboard.retrieval_insights.hot_queries.length" class="muted">暂无选型检索日志。</p>
+              <p v-if="!dashboard.retrieval_insights.hot_queries.length" class="muted">{{ bi("暂无选型检索日志。", "No selection retrieval logs yet.") }}</p>
               <ul v-else class="training-insight-list">
                 <li v-for="(item, idx) in dashboard.retrieval_insights.hot_queries" :key="idx" class="training-insight-item">
                   <p class="training-insight-query">{{ item.query_preview }}</p>
                   <div class="training-insight-meta">
-                    <span class="training-meta-chip">{{ item.count }} 次提问</span>
-                    <span class="training-meta-chip">平均命中 {{ item.avg_hit_count }} 条</span>
+                    <span class="training-meta-chip">{{ bi(`${item.count} 次提问`, `${item.count} asks`) }}</span>
+                    <span class="training-meta-chip">{{ bi(`平均命中 ${item.avg_hit_count} 条`, `Avg ${item.avg_hit_count} hits`) }}</span>
                   </div>
                 </li>
               </ul>
             </section>
 
-            <section class="training-insight-card" aria-label="零命中资料缺口">
+            <section class="training-insight-card" :aria-label="bi('零命中资料缺口', 'Zero-Hit Knowledge Gaps')">
               <div class="training-insight-head">
-                <h3 class="training-section-title">零命中 / 资料缺口问题</h3>
+                <h3 class="training-section-title">{{ bi("零命中 / 资料缺口问题", "Zero-Hit Knowledge Gaps") }}</h3>
                 <span class="training-insight-summary is-warn">
-                  零命中率 {{ Math.round(dashboard.retrieval_insights.zero_hit_rate * 100) }}%
+                  {{ bi("零命中率", "Zero-Hit Rate") }} {{ Math.round(dashboard.retrieval_insights.zero_hit_rate * 100) }}%
                 </span>
               </div>
-              <p v-if="!dashboard.retrieval_insights.zero_hit_gaps.length" class="muted">当前周期暂无零命中缺口，知识库覆盖良好。</p>
+              <p v-if="!dashboard.retrieval_insights.zero_hit_gaps.length" class="muted">{{ bi("当前周期暂无零命中缺口，知识库覆盖良好。", "No zero-hit knowledge gaps in this window.") }}</p>
               <ul v-else class="training-insight-list">
                 <li v-for="(item, idx) in dashboard.retrieval_insights.zero_hit_gaps" :key="idx" class="training-insight-item">
                   <p class="training-insight-query">{{ item.query_preview }}</p>
                   <div class="training-insight-meta">
-                    <span class="training-meta-chip">缺口 {{ item.count }} 次</span>
-                    <span class="training-gap-badge">待补齐资料</span>
+                    <span class="training-meta-chip">{{ bi(`缺口 ${item.count} 次`, `${item.count} miss(es)`) }}</span>
+                    <span class="training-gap-badge">{{ bi("待补齐资料", "Docs Needed") }}</span>
                   </div>
                 </li>
               </ul>

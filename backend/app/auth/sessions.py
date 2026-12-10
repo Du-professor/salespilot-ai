@@ -5,6 +5,7 @@ import secrets
 import time
 from dataclasses import dataclass
 
+from app.auth.kb_guard import ACCESS_LEVEL_RANK, normalize_access_level, sync_org_casbin_rules
 from app.infrastructure.sqlite import DEMO_ORG, Database, record_audit
 
 COOKIE_NAME = "salespilot_session"
@@ -36,6 +37,14 @@ class AccountManagedExternallyError(Exception):
     """外部 OIDC 托管账号不支持本地重置密码异常。"""
 
 
+class AccountDisabledError(Exception):
+    """员工账号已被停用异常。"""
+
+
+class AccountSelfModificationError(Exception):
+    """管理员尝试停用/删除/降权自身当前账号异常。"""
+
+
 @dataclass(frozen=True)
 class Principal:
     org_id: str
@@ -44,6 +53,37 @@ class Principal:
     role: str
     groups: tuple[str, ...] = ()
     auth_source: str = "session"
+    sales_roles: tuple[str, ...] = ()
+    explicit_permissions: frozenset[str] | None = None
+    max_access_level: str = "standard"
+
+    def effective_permissions(self) -> tuple[str, ...]:
+        if not self.org_id:
+            return ()
+        if self.role == "admin" or (self.org_id == DEMO_ORG and self.role == "sales" and self.user_id == "sales-a"):
+            return (
+                "workspace:manage",
+                "catalog:read",
+                "selection:run",
+                "history:read",
+                "report:read",
+                "manual:download",
+                "training:use",
+            )
+        if self.explicit_permissions is not None:
+            return tuple(sorted(self.explicit_permissions))
+        defaults = {
+            "sales": (
+                "catalog:read",
+                "selection:run",
+                "history:read",
+                "report:read",
+                "manual:download",
+                "training:use",
+            ),
+            "catalog_viewer": ("catalog:read", "manual:download"),
+        }
+        return defaults.get(self.role, ())
 
     def allows(self, action: str) -> bool:
         if not self.org_id:
@@ -52,12 +92,94 @@ class Principal:
             if self.role == "admin":
                 return True
             return self.org_id == DEMO_ORG and self.role == "sales" and self.user_id == "sales-a"
-        allowed = {
-            "admin": {"workspace:manage", "catalog:read", "selection:run", "report:read"},
-            "sales": {"catalog:read", "selection:run", "report:read"},
-            "catalog_viewer": {"catalog:read"},
-        }
-        return action in allowed.get(self.role, set())
+        if self.role == "admin" or (self.org_id == DEMO_ORG and self.role == "sales" and self.user_id == "sales-a"):
+            return action in set(self.effective_permissions())
+        if self.explicit_permissions is not None:
+            return action in self.explicit_permissions
+        return action in set(self.effective_permissions())
+
+
+def _parse_role_permissions(raw_json: str | None) -> dict[str, bool]:
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def enrich_principal_with_sales_roles(connection, principal: Principal) -> Principal:
+    """加载账号绑定的销售业务角色，同步合并数据授权组（groups）、细粒度功能权限与最高密级。"""
+    rows = connection.execute(
+        """SELECT sr.role_key, sr.permissions_json, sr.max_access_level
+        FROM account_sales_roles AS asr
+        JOIN sales_roles AS sr
+            ON sr.org_id = asr.org_id AND sr.role_key = asr.role_key
+        WHERE asr.org_id = ? AND asr.user_id = ?
+        ORDER BY sr.role_key""",
+        (principal.org_id, principal.user_id),
+    ).fetchall()
+    if not rows:
+        if principal.allows("workspace:manage") and principal.max_access_level != "confidential":
+            return Principal(
+                org_id=principal.org_id,
+                user_id=principal.user_id,
+                username=principal.username,
+                role=principal.role,
+                groups=principal.groups,
+                auth_source=principal.auth_source,
+                sales_roles=principal.sales_roles,
+                explicit_permissions=principal.explicit_permissions,
+                max_access_level="confidential",
+            )
+        return principal
+    role_keys = tuple(row["role_key"] for row in rows)
+    merged_groups = tuple(dict.fromkeys([*principal.groups, *role_keys]))
+    best_rank = 1
+    best_level = "standard"
+    for row in rows:
+        lvl = normalize_access_level(row["max_access_level"])
+        rank = ACCESS_LEVEL_RANK[lvl]
+        if rank > best_rank:
+            best_rank = rank
+            best_level = lvl
+    if principal.allows("workspace:manage"):
+        return Principal(
+            org_id=principal.org_id,
+            user_id=principal.user_id,
+            username=principal.username,
+            role=principal.role,
+            groups=merged_groups,
+            auth_source=principal.auth_source,
+            sales_roles=role_keys,
+            explicit_permissions=None,
+            max_access_level="confidential",
+        )
+    perms: set[str] = {"catalog:read"}
+    mapping = (
+        ("can_use_selection", "selection:run"),
+        ("can_view_history", "history:read"),
+        ("can_export_reports", "report:read"),
+        ("can_download_manuals", "manual:download"),
+        ("can_use_training", "training:use"),
+    )
+    for row in rows:
+        data = _parse_role_permissions(row["permissions_json"])
+        for flag, perm_name in mapping:
+            if data.get(flag, True):
+                perms.add(perm_name)
+    return Principal(
+        org_id=principal.org_id,
+        user_id=principal.user_id,
+        username=principal.username,
+        role=principal.role,
+        groups=merged_groups,
+        auth_source=principal.auth_source,
+        sales_roles=role_keys,
+        explicit_permissions=frozenset(perms),
+        max_access_level=best_level,
+    )
 
 
 def _password_hash(password: str, salt: bytes) -> str:
@@ -90,36 +212,58 @@ def _validate_username(username: str) -> str:
     return clean
 
 
-def _account_view(row) -> dict[str, object]:
+def _account_view(row, sales_roles: tuple[str, ...] = ()) -> dict[str, object]:
     org_id = row["org_id"]
     user_id = row["user_id"]
     username = row["username"]
     role = row["role"]
+    disabled = bool(row["disabled"]) if "disabled" in row.keys() else False
     return {
         "user_id": user_id,
         "username": username,
         "role": role,
         "can_manage_workspace": Principal(org_id, user_id, username, role).allows("workspace:manage"),
         "auth_type": "oidc" if row["password_hash"] == "!oidc" else "password",
+        "sales_roles": sales_roles,
+        "disabled": disabled,
     }
 
 
-def seed_demo_account(database: Database, username: str, password: str) -> None:
+def seed_demo_account(
+    database: Database,
+    username: str,
+    password: str,
+    *,
+    role: str = "sales",
+) -> None:
+    if role not in VALID_ROLES:
+        raise ValueError(f"Unsupported role: {role}")
     _validate_password(password)
     with database.connect() as connection:
+        connection.execute(
+            "DELETE FROM login_attempts WHERE scope = 'account' AND subject_key = ?",
+            (username.strip().lower(),),
+        )
         account = connection.execute(
-            "SELECT password_hash FROM accounts WHERE org_id = ? AND user_id = ?",
+            "SELECT role, password_hash FROM accounts WHERE org_id = ? AND user_id = ?",
             (DEMO_ORG, username),
         ).fetchone()
-        if account and _matches_password(password, account["password_hash"]):
+        if account and account["role"] == role and _matches_password(password, account["password_hash"]):
             return
+        password_hash = (
+            account["password_hash"]
+            if account and _matches_password(password, account["password_hash"])
+            else _password_hash(password, secrets.token_bytes(16))
+        )
         connection.execute(
             """
             INSERT INTO accounts (org_id, user_id, username, role, password_hash)
-            VALUES (?, ?, ?, 'sales', ?)
-            ON CONFLICT (org_id, user_id) DO UPDATE SET password_hash = excluded.password_hash
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (org_id, user_id) DO UPDATE SET
+                role = excluded.role,
+                password_hash = excluded.password_hash
             """,
-            (DEMO_ORG, username, username, _password_hash(password, secrets.token_bytes(16))),
+            (DEMO_ORG, username, username, role, password_hash),
         )
         connection.execute(
             "DELETE FROM sessions WHERE org_id = ? AND user_id = ?", (DEMO_ORG, username)
@@ -151,6 +295,12 @@ def sign_in(
         stored = account["password_hash"] if account else DUMMY_HASH
         if not _matches_password(password, stored) or account is None:
             return None
+        if "disabled" in account.keys() and int(account["disabled"] or 0) != 0:
+            record_audit(
+                connection, org_id=account["org_id"], user_id=account["user_id"],
+                action="session_disabled_rejected", object_id=portal or "sales", request_id=request_id,
+            )
+            raise AccountDisabledError("该账号已被停用，请联系系统管理员。")
         principal = Principal(
             account["org_id"], account["user_id"], account["username"], account["role"]
         )
@@ -185,7 +335,8 @@ def sign_in(
             connection, org_id=principal.org_id, user_id=principal.user_id,
             action="session_created", request_id=request_id,
         )
-        return principal, token
+        enriched = enrich_principal_with_sales_roles(connection, principal)
+        return enriched, token
 
 
 def find_principal(database: Database, token: str) -> Principal | None:
@@ -194,11 +345,13 @@ def find_principal(database: Database, token: str) -> Principal | None:
             """
             SELECT a.org_id, a.user_id, a.username, a.role FROM sessions AS s
             JOIN accounts AS a ON a.org_id = s.org_id AND a.user_id = s.user_id
-            WHERE s.token_hash = ? AND s.expires_at > ?
+            WHERE s.token_hash = ? AND s.expires_at > ? AND COALESCE(a.disabled, 0) = 0
             """,
             (_token_hash(token), int(time.time())),
         ).fetchone()
-        return Principal(**dict(account)) if account else None
+        if not account:
+            return None
+        return enrich_principal_with_sales_roles(connection, Principal(**dict(account)))
 
 
 def sign_out(database: Database, actor: Principal, token: str, request_id: str) -> None:
@@ -226,15 +379,40 @@ def upsert_oidc_account(database: Database, principal: Principal) -> None:
 
 
 def list_org_accounts(database: Database, org_id: str) -> list[dict[str, object]]:
-    """查询指定组织内的全部账号视图（绝不返回密码哈希）。"""
+    """查询指定组织内的全部账号视图（绝不返回密码哈希，包含绑定销售角色）。"""
     with database.connect() as connection:
         rows = connection.execute(
-            "SELECT org_id, user_id, username, role, password_hash FROM accounts WHERE org_id = ?",
+            "SELECT org_id, user_id, username, role, password_hash, disabled FROM accounts WHERE org_id = ?",
             (org_id,),
         ).fetchall()
-    items = [_account_view(row) for row in rows]
+        role_rows = connection.execute(
+            "SELECT user_id, role_key FROM account_sales_roles WHERE org_id = ? ORDER BY role_key",
+            (org_id,),
+        ).fetchall()
+    roles_by_user: dict[str, list[str]] = {}
+    for item in role_rows:
+        roles_by_user.setdefault(item["user_id"], []).append(item["role_key"])
+    items = [_account_view(row, tuple(roles_by_user.get(row["user_id"], ()))) for row in rows]
     items.sort(key=lambda item: (0 if item["can_manage_workspace"] else 1, str(item["username"]).lower()))
     return items
+
+
+def _validate_org_sales_roles(connection, org_id: str, role_keys: tuple[str, ...]) -> tuple[str, ...]:
+    deduped = tuple(dict.fromkeys(key.strip() for key in role_keys if key.strip()))
+    if not deduped:
+        return ()
+    placeholders = ", ".join("?" for _ in deduped)
+    existing = {
+        row["role_key"]
+        for row in connection.execute(
+            f"SELECT role_key FROM sales_roles WHERE org_id = ? AND role_key IN ({placeholders})",
+            (org_id, *deduped),
+        ).fetchall()
+    }
+    missing = [key for key in deduped if key not in existing]
+    if missing:
+        raise ValueError(f"销售业务角色不存在：{', '.join(missing)}")
+    return deduped
 
 
 def create_org_account(
@@ -245,6 +423,7 @@ def create_org_account(
     role: str,
     password: str,
     request_id: str,
+    sales_roles: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """在本组织内创建新员工账号并记录审计日志。"""
     clean_username = _validate_username(username)
@@ -256,6 +435,7 @@ def create_org_account(
 
     with database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        validated_roles = _validate_org_sales_roles(connection, actor.org_id, sales_roles)
         duplicate = connection.execute(
             "SELECT 1 FROM accounts WHERE org_id = ? AND (lower(user_id) = ? OR lower(username) = ?)",
             (actor.org_id, user_id, clean_username.lower()),
@@ -269,6 +449,13 @@ def create_org_account(
             """,
             (actor.org_id, user_id, clean_username, role, password_hash),
         )
+        if validated_roles:
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            connection.executemany(
+                "INSERT INTO account_sales_roles (org_id, user_id, role_key, created_at) VALUES (?, ?, ?, ?)",
+                [(actor.org_id, user_id, rk, now_iso) for rk in validated_roles],
+            )
+        sync_org_casbin_rules(connection, actor.org_id)
         record_audit(
             connection,
             org_id=actor.org_id,
@@ -276,13 +463,57 @@ def create_org_account(
             action="account_created",
             object_id=user_id,
             request_id=request_id,
-            versions_json=json.dumps({"role": role}),
+            versions_json=json.dumps({"role": role, "sales_roles": list(validated_roles)}),
         )
         created = connection.execute(
             "SELECT org_id, user_id, username, role, password_hash FROM accounts WHERE org_id = ? AND user_id = ?",
             (actor.org_id, user_id),
         ).fetchone()
-    return _account_view(created)
+    return _account_view(created, validated_roles)
+
+
+def set_account_sales_roles(
+    database: Database,
+    *,
+    actor: Principal,
+    target_user_id: str,
+    sales_roles: tuple[str, ...],
+    request_id: str,
+) -> dict[str, object]:
+    """为指定员工绑定销售业务角色并写入审计日志。"""
+    normalized_id = target_user_id.strip()
+    if not normalized_id:
+        raise AccountNotFoundError(target_user_id)
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT org_id, user_id, username, role, password_hash FROM accounts WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        ).fetchone()
+        if row is None:
+            raise AccountNotFoundError(normalized_id)
+        validated_roles = _validate_org_sales_roles(connection, actor.org_id, sales_roles)
+        connection.execute(
+            "DELETE FROM account_sales_roles WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        if validated_roles:
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            connection.executemany(
+                "INSERT INTO account_sales_roles (org_id, user_id, role_key, created_at) VALUES (?, ?, ?, ?)",
+                [(actor.org_id, normalized_id, rk, now_iso) for rk in validated_roles],
+            )
+        sync_org_casbin_rules(connection, actor.org_id)
+        record_audit(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            action="account_sales_roles_updated",
+            object_id=normalized_id,
+            request_id=request_id,
+            versions_json=json.dumps({"sales_roles": list(validated_roles)}),
+        )
+    return _account_view(row, validated_roles)
 
 
 def reset_org_account_password(
@@ -337,3 +568,165 @@ def reset_org_account_password(
         "role": row["role"],
         "revoked_sessions": int(revoked or 0),
     }
+
+
+def update_org_account(
+    database: Database,
+    *,
+    actor: Principal,
+    target_user_id: str,
+    role: str | None = None,
+    disabled: bool | None = None,
+    request_id: str,
+) -> dict[str, object]:
+    """更新指定员工账号的基础角色或启用/停用状态（不允许修改当前登录管理员自身）。"""
+    normalized_id = target_user_id.strip()
+    if not normalized_id:
+        raise AccountNotFoundError(target_user_id)
+    if role is not None and role not in VALID_ROLES:
+        raise ValueError(f"Unsupported role: {role}")
+    if role is None and disabled is None:
+        raise ValueError("请至少提供需要更新的角色或停用状态。")
+
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT org_id, user_id, username, role, password_hash, disabled FROM accounts WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        ).fetchone()
+        if row is None:
+            raise AccountNotFoundError(normalized_id)
+        if row["user_id"] == actor.user_id:
+            if disabled is True:
+                raise AccountSelfModificationError("不能停用当前正在使用的管理员账号。")
+            if role is not None and role != row["role"]:
+                raise AccountSelfModificationError("不能更改当前正在使用的管理员账号角色。")
+        next_role = role if role is not None else row["role"]
+        current_disabled = bool(row["disabled"]) if "disabled" in row.keys() else False
+        next_disabled = bool(disabled) if disabled is not None else current_disabled
+        connection.execute(
+            "UPDATE accounts SET role = ?, disabled = ? WHERE org_id = ? AND user_id = ?",
+            (next_role, 1 if next_disabled else 0, actor.org_id, normalized_id),
+        )
+        revoked = 0
+        if next_disabled or next_role != row["role"]:
+            revoked = connection.execute(
+                "DELETE FROM sessions WHERE org_id = ? AND user_id = ?",
+                (actor.org_id, normalized_id),
+            ).rowcount or 0
+        sync_org_casbin_rules(connection, actor.org_id)
+        updated = connection.execute(
+            "SELECT org_id, user_id, username, role, password_hash, disabled FROM accounts WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        ).fetchone()
+        role_rows = connection.execute(
+            "SELECT role_key FROM account_sales_roles WHERE org_id = ? AND user_id = ? ORDER BY role_key",
+            (actor.org_id, normalized_id),
+        ).fetchall()
+        sales_roles = tuple(item["role_key"] for item in role_rows)
+        record_audit(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            action="account_updated",
+            object_id=normalized_id,
+            request_id=request_id,
+            versions_json=json.dumps({
+                "role": next_role,
+                "disabled": next_disabled,
+                "revoked_sessions": int(revoked),
+            }),
+        )
+    return _account_view(updated, sales_roles)
+
+
+def delete_org_account(
+    database: Database,
+    *,
+    actor: Principal,
+    target_user_id: str,
+    request_id: str,
+) -> dict[str, object]:
+    """彻底删除指定员工账号并级联清理会话与个人数据（禁止删除当前管理员自身）。"""
+    normalized_id = target_user_id.strip()
+    if not normalized_id:
+        raise AccountNotFoundError(target_user_id)
+    if normalized_id == actor.user_id:
+        raise AccountSelfModificationError("不能删除当前正在使用的管理员账号。")
+
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT org_id, user_id, username, role FROM accounts WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        ).fetchone()
+        if row is None:
+            raise AccountNotFoundError(normalized_id)
+        if row["user_id"] == actor.user_id:
+            raise AccountSelfModificationError("不能删除当前正在使用的管理员账号。")
+        connection.execute(
+            "DELETE FROM sessions WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM account_sales_roles WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM user_preferences WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM training_course_progress WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM training_quiz_attempts WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            """DELETE FROM training_spar_turns
+               WHERE org_id = ? AND session_id IN (
+                   SELECT session_id FROM training_spar_sessions WHERE org_id = ? AND user_id = ?
+               )""",
+            (actor.org_id, actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM training_spar_sessions WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM rag_chat_attachments WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM rag_conversation_settings WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM rag_recommendation_turns WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM library_kb_grants WHERE org_id = ? AND subject_type = 'user' AND subject_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM login_attempts WHERE scope = 'account' AND subject_key IN (?, ?)",
+            (row["user_id"].lower(), row["username"].lower()),
+        )
+        connection.execute(
+            "DELETE FROM accounts WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        sync_org_casbin_rules(connection, actor.org_id)
+        record_audit(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            action="account_deleted",
+            object_id=normalized_id,
+            request_id=request_id,
+            versions_json=json.dumps({"username": row["username"], "role": row["role"]}),
+        )
+    return {"user_id": row["user_id"], "username": row["username"]}

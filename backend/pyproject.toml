@@ -17,6 +17,7 @@ dependencies = [
     "pypdf>=5,<7",
     "httpx==0.28.1",
     "cryptography>=46,<50",
+    "casbin>=1.36,<2",
 ]
 
 [project.optional-dependencies]
@@ -34,6 +35,7 @@ local = [
 enterprise = [
     "psycopg[binary]>=3.2,<4",
     "redis>=5.0,<6",
+    "qdrant-client>=1.12,<2",
 ]
 dev = [
     "pytest==8.4.2",

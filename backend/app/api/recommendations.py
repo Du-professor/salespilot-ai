@@ -1,3 +1,4 @@
+import json
 import re
 import shutil
 import tempfile
@@ -11,23 +12,25 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import ValidationError
 
 from app.api.errors import ApiProblem
-from app.api.knowledge_bases import DEFAULT_BASE_ID, accessible_base_ids, index_scope, require_base
+from app.api.knowledge_bases import DEFAULT_BASE_ID, DEFAULT_BASE_NAME, accessible_base_ids, index_scope, require_base
 from app.api.session import check_origin, require_permission, require_principal
+from app.auth.kb_guard import authorized_published_documents
 from app.auth.sessions import Principal
 from app.contracts import ApiError
 from app.contracts.common import Identifier
 from app.contracts.rag_workspace import (
     ChatAttachmentSummary, ConversationHistory, ConversationList, ConversationSummary, ConversationTurn,
-    ConversationUpdate, HistoryEntry, LocatedCitation, ManualAttachment, PreviousTurn, RagContext, RagDocumentError,
-    RagIndexConflict, RagModelInvalid, RagModelUnavailable, RagRecommendation, RagUnavailable, RecommendationInput,
-    RecommendationTurn, SpeechTranscription,
+    ConversationUpdate, HistoryEntry, InvokedSkillSummary, KnowledgeBaseScope, LocatedCitation, ManualAttachment, PreviousTurn,
+    RagContext, RagDocumentError, RagIndexConflict, RagModelInvalid, RagModelUnavailable, RagRecommendation,
+    RagUnavailable, RecommendationInput, RecommendationTurn, SkillExecutionContext, SkillToolObservation,
+    SpeechTranscription,
 )
 from app.infrastructure.chat_attachments import (
     CHAT_AUDIO_MAX_BYTES, CHAT_DOCUMENT_MAX_BYTES, bind_attachments_to_turn, cleanup_conversation_attachments,
     delete_draft_attachment, load_attachments_by_turn, resolve_pending_turn_attachments, save_and_parse_chat_attachment,
     stream_chat_attachment, transcribe_audio_upload,
 )
-from app.infrastructure.library import download_response, published_documents
+from app.infrastructure.library import download_response
 from app.infrastructure.sqlite import record_audit
 from app.infrastructure.telemetry import record_retrieval_event
 from app.infrastructure.uploads import stream_multipart_upload
@@ -71,21 +74,48 @@ def _sources(reply) -> set[tuple[str, str]]:
     return {_key(item) for item in (*reply.citations, *reply.manuals)}
 
 
-def _effective_user_text(body: RecommendationInput) -> str:
-    return body.text or "请结合上传的附件进行产品选型或技术分析。"
+def _effective_user_text(body: RecommendationInput, resolved_skill=None) -> tuple[str, str]:
+    if resolved_skill is not None:
+        clean_q = resolved_skill.cleaned_query.strip()
+        display_text = f"/{resolved_skill.slug} {clean_q}".strip()
+        if clean_q:
+            rag_text = clean_q
+        elif body.locale == "en-US":
+            rag_text = f"Analyze with skill /{resolved_skill.slug} ({resolved_skill.name_en}) using context and attachments."
+        else:
+            rag_text = f"请按技能 {resolved_skill.name_zh}（/{resolved_skill.slug}）结合上下文与资料进行分析。"
+        return display_text, rag_text
+    plain = body.text or "请结合上传的附件进行产品选型或技术分析。"
+    return plain, plain
 
 
-def _prior_request(connection, owner, body):
-    expected_text = _effective_user_text(body)
+def _stored_kb_ids(row) -> tuple[str, ...]:
+    raw = row["knowledge_base_ids_json"] if "knowledge_base_ids_json" in row.keys() else None
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list) and loaded:
+                return tuple(str(item) for item in loaded if item)
+        except (TypeError, ValueError):
+            pass
+    return (row["knowledge_base_id"],)
+
+
+def _prior_request(connection, owner, body, expected_text: str, *, target_kbs: tuple[str, ...], multi_mode: bool):
     row = connection.execute(
-        """SELECT conversation_id, knowledge_base_id, user_text, response_json FROM rag_recommendation_turns
+        """SELECT conversation_id, knowledge_base_id, knowledge_base_ids_json, user_text, response_json
+        FROM rag_recommendation_turns
         WHERE org_id=? AND user_id=? AND client_request_id=?""", (*owner, body.client_request_id),
     ).fetchone()
-    if row is not None and (
-        row["conversation_id"] != body.conversation_id or row["user_text"] != expected_text
-        or row["knowledge_base_id"] != body.knowledge_base_id
-    ):
-        raise ApiProblem(409, "recommendation_request_conflict", "这条请求已用于其他内容或知识库。")
+    if row is not None:
+        prior_kbs = _stored_kb_ids(row)
+        same_kbs = (
+            prior_kbs == target_kbs
+            if multi_mode or row["knowledge_base_ids_json"] is not None
+            else row["knowledge_base_id"] == target_kbs[0]
+        )
+        if row["conversation_id"] != body.conversation_id or row["user_text"] != expected_text or not same_kbs:
+            raise ApiProblem(409, "recommendation_request_conflict", "这条请求已用于其他内容或知识库。")
     return row
 
 
@@ -126,7 +156,8 @@ def _replay(row, visible) -> RecommendationTurn:
 
 def _recent_turns(connection, owner, conversation_id):
     return connection.execute(
-        """SELECT sequence, knowledge_base_id, user_text, response_json FROM rag_recommendation_turns
+        """SELECT sequence, knowledge_base_id, knowledge_base_ids_json, user_text, response_json
+        FROM rag_recommendation_turns
         WHERE org_id=? AND user_id=? AND conversation_id=? ORDER BY sequence DESC LIMIT 8""",
         (*owner, conversation_id),
     ).fetchall()
@@ -244,22 +275,69 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
     database = request.app.state.database
     owner = (actor.org_id, actor.user_id)
     scope = (*owner, body.conversation_id)
-    user_text = _effective_user_text(body)
+    mcp_repo = getattr(request.app.state, "mcp_skills", None)
+    resolved_skill = (
+        mcp_repo.resolve_skill_for_turn(actor, skill_id=body.skill_id, raw_text=body.text)
+        if mcp_repo is not None
+        else None
+    )
+    user_text, rag_text = _effective_user_text(body, resolved_skill)
+    multi_mode = body.knowledge_base_ids is not None
+    target_kb_ids = body.knowledge_base_ids if multi_mode else (body.knowledge_base_id,)
+    primary_kb_id = target_kb_ids[0]
+
     with database.connect() as connection:
         connection.execute("BEGIN")
         _require_active_conversation(connection, scope)
-        prior = _prior_request(connection, owner, body)
+        prior = _prior_request(connection, owner, body, user_text, target_kbs=target_kb_ids, multi_mode=multi_mode)
         recent = _recent_turns(connection, owner, body.conversation_id)
-        if recent and recent[0]["knowledge_base_id"] != body.knowledge_base_id:
+        if (
+            recent
+            and not multi_mode
+            and recent[0]["knowledge_base_ids_json"] is None
+            and recent[0]["knowledge_base_id"] != primary_kb_id
+        ):
             raise ApiProblem(409, "conversation_knowledge_base_conflict", "请新建对话以切换知识库。")
-        require_base(connection, actor, body.knowledge_base_id)
-        base_scope = index_scope(connection, actor.org_id, body.knowledge_base_id)
-        if body.knowledge_base_id != DEFAULT_BASE_ID and not base_scope["active_index_version"]:
-            raise ApiProblem(503, "knowledge_base_index_pending", "此知识库的索引尚未接入。")
-        documents = published_documents(connection, actor.org_id, base_id=body.knowledge_base_id)
+
+        kb_scopes: list[KnowledgeBaseScope] = []
+        kb_versions: dict[str, str | None] = {}
+        kb_name_map: dict[str, str] = {}
+        primary_scope: dict | None = None
+        for kb_id in target_kb_ids:
+            require_base(connection, actor, kb_id)
+            sc = index_scope(connection, actor.org_id, kb_id)
+            if kb_id != DEFAULT_BASE_ID and not sc["active_index_version"]:
+                raise ApiProblem(503, "knowledge_base_index_pending", "此知识库的索引尚未接入。")
+            if primary_scope is None:
+                primary_scope = sc
+            kb_versions[kb_id] = sc["active_index_version"]
+            kb_name_map[kb_id] = sc.get("name") or (DEFAULT_BASE_NAME if kb_id == DEFAULT_BASE_ID else kb_id)
+            kb_scopes.append(KnowledgeBaseScope(
+                knowledge_base_id=sc["knowledge_base_id"],
+                index_version=sc["active_index_version"],
+                embedding_model_id=sc["embedding_model_id"],
+                embedding_model_revision=sc.get("embedding_model_revision"),
+            ))
+        assert primary_scope is not None
+
+        documents = authorized_published_documents(connection, actor, allowed_bases=set(target_kb_ids))
         visible = {_key(doc): doc for doc in documents}
+        if multi_mode or (recent and recent[0]["knowledge_base_ids_json"] is not None):
+            all_allowed = accessible_base_ids(connection, actor)
+            context_visible = {
+                _key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=all_allowed)
+            }
+        else:
+            context_visible = set(visible.keys())
+
         if prior is not None:
-            return _replay(prior, visible.keys())
+            replay_visible = visible.keys()
+            if multi_mode or prior["knowledge_base_ids_json"] is not None:
+                all_allowed = accessible_base_ids(connection, actor)
+                replay_visible = {
+                    _key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=all_allowed)
+                }
+            return _replay(prior, replay_visible)
         att_summaries, att_contexts = resolve_pending_turn_attachments(
             connection,
             org_id=actor.org_id,
@@ -273,18 +351,72 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
     for row in reversed(recent):
         reply = RecommendationTurn.model_validate_json(row["response_json"])
         sources = _sources(reply)
-        if sources <= visible.keys():
+        if sources <= context_visible:
             previous_turns.append(PreviousTurn(text=row["user_text"], answer=reply.answer))
             context_sources.update(sources)
+
+    skill_ctx: SkillExecutionContext | None = None
+    invoked_summary: InvokedSkillSummary | None = None
+    if resolved_skill is not None:
+        observations: list[SkillToolObservation] = []
+        called_names: list[str] = []
+        if mcp_repo is not None and resolved_skill.bound_mcp_tools:
+            server_name_map = {
+                (b.server_id, b.tool_name): b.server_name for b in resolved_skill.bound_mcp_tools
+            }
+            tool_results = mcp_repo.invoke_bound_tools(
+                org_id=actor.org_id,
+                bindings=resolved_skill.bound_mcp_tools,
+                user_query=rag_text,
+                max_calls=3,
+            )
+            for item in tool_results:
+                observations.append(
+                    SkillToolObservation(
+                        tool_name=item.tool_name,
+                        server_name=server_name_map.get((item.server_id, item.tool_name), ""),
+                        content_text=item.content_text,
+                        is_error=item.is_error,
+                    )
+                )
+                if not item.is_error:
+                    called_names.append(item.tool_name)
+        skill_ctx = SkillExecutionContext(
+            skill_id=resolved_skill.skill_id,
+            slug=resolved_skill.slug,
+            command=resolved_skill.command,
+            version=resolved_skill.version,
+            name_zh=resolved_skill.name_zh,
+            name_en=resolved_skill.name_en,
+            prompt_template_zh=resolved_skill.prompt_template_zh,
+            prompt_template_en=resolved_skill.prompt_template_en,
+            output_format=resolved_skill.output_format,
+            tool_observations=tuple(observations),
+        )
+        invoked_summary = InvokedSkillSummary(
+            skill_id=resolved_skill.skill_id,
+            slug=resolved_skill.slug,
+            command=resolved_skill.command,
+            version=resolved_skill.version,
+            name_zh=resolved_skill.name_zh,
+            name_en=resolved_skill.name_en,
+            output_format=resolved_skill.output_format,
+            mcp_tools_called=tuple(called_names),
+        )
+
     t0 = time.perf_counter()
     generated = _generate(request.app.state.rag_engine, RagContext(
-        org_id=actor.org_id, user_id=actor.user_id, text=user_text,
+        org_id=actor.org_id, user_id=actor.user_id, text=rag_text,
         previous_turns=tuple(previous_turns), documents=documents,
-        knowledge_base_id=base_scope["knowledge_base_id"],
-        index_version=base_scope["active_index_version"],
-        embedding_model_id=base_scope["embedding_model_id"],
-        text_model_config_id=base_scope.get("text_model_config_id"),
+        knowledge_base_id=primary_scope["knowledge_base_id"],
+        index_version=primary_scope["active_index_version"],
+        embedding_model_id=primary_scope["embedding_model_id"],
+        embedding_model_revision=primary_scope.get("embedding_model_revision"),
+        knowledge_base_scopes=tuple(kb_scopes),
+        text_model_config_id=primary_scope.get("text_model_config_id"),
         attachments=tuple(att_contexts),
+        locale=body.locale,
+        skill=skill_ctx,
     ))
     latency_ms = (time.perf_counter() - t0) * 1000.0
     if not _sources(generated) <= visible.keys():
@@ -292,7 +424,7 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
     record_retrieval_event(
         database,
         org_id=actor.org_id,
-        knowledge_base_id=body.knowledge_base_id,
+        knowledge_base_id=primary_kb_id,
         user_id=actor.user_id,
         source="selection",
         strategy="hybrid",
@@ -309,35 +441,61 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
     turn = RecommendationTurn(
         turn_id=uuid4().hex, conversation_id=body.conversation_id, created_at=datetime.now(UTC),
         status=generated.status, answer=generated.answer, models=generated.models,
-        citations=tuple(LocatedCitation(**item.model_dump(), filename=visible[_key(item)].filename)
-                        for item in generated.citations),
+        citations=tuple(
+            LocatedCitation(
+                **item.model_dump(),
+                filename=visible[_key(item)].filename,
+                knowledge_base_id=visible[_key(item)].knowledge_base_id,
+                knowledge_base_name=kb_name_map.get(
+                    visible[_key(item)].knowledge_base_id,
+                    visible[_key(item)].knowledge_base_id,
+                ),
+            )
+            for item in generated.citations
+        ),
         manuals=manuals, has_report=generated.include_report,
+        knowledge_base_ids=target_kb_ids,
         attachments=tuple(att_summaries),
+        invoked_skill=invoked_summary,
     )
     archived = bool(turn.manuals or turn.has_report)
     with database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         _require_active_conversation(connection, scope)
-        current = {_key(doc) for doc in published_documents(connection, actor.org_id, base_id=body.knowledge_base_id)}
-        current_scope = index_scope(connection, actor.org_id, body.knowledge_base_id)
-        prior = _prior_request(connection, owner, body)
+        current = {_key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=set(target_kb_ids))}
+        prior = _prior_request(connection, owner, body, user_text, target_kbs=target_kb_ids, multi_mode=multi_mode)
         if prior is not None:
-            return _replay(prior, current)
+            replay_cur = current
+            if multi_mode or prior["knowledge_base_ids_json"] is not None:
+                all_allowed = accessible_base_ids(connection, actor)
+                replay_cur = {
+                    _key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=all_allowed)
+                }
+            return _replay(prior, replay_cur)
         newest = connection.execute(
             """SELECT max(sequence) FROM rag_recommendation_turns
             WHERE org_id=? AND user_id=? AND conversation_id=?""", (*owner, body.conversation_id),
         ).fetchone()[0]
         if (recent[0]["sequence"] if recent else None) != newest:
             raise ApiProblem(409, "conversation_changed", "此会话已有新回复，请重试当前需求。")
-        if current_scope["active_index_version"] != base_scope["active_index_version"]:
+        for kb_id in target_kb_ids:
+            if index_scope(connection, actor.org_id, kb_id)["active_index_version"] != kb_versions[kb_id]:
+                raise _sources_changed()
+        if multi_mode or (recent and recent[0]["knowledge_base_ids_json"] is not None):
+            all_allowed = accessible_base_ids(connection, actor)
+            current_context_visible = {
+                _key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=all_allowed)
+            }
+        else:
+            current_context_visible = current
+        if not (_sources(turn) <= current and context_sources <= current_context_visible):
             raise _sources_changed()
-        if not (_sources(turn) | context_sources) <= current:
-            raise _sources_changed()
+        kb_ids_json = json.dumps(list(target_kb_ids), ensure_ascii=False) if multi_mode else None
         connection.execute(
             """INSERT INTO rag_recommendation_turns
-            (turn_id, org_id, user_id, conversation_id, knowledge_base_id, client_request_id, user_text, response_json, archived)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (turn.turn_id, *owner, body.conversation_id, body.knowledge_base_id, body.client_request_id, user_text,
+            (turn_id, org_id, user_id, conversation_id, knowledge_base_id, knowledge_base_ids_json, client_request_id, user_text, response_json, archived)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (turn.turn_id, *owner, body.conversation_id, primary_kb_id, kb_ids_json, body.client_request_id, user_text,
              turn.model_dump_json(), archived),
         )
         bind_attachments_to_turn(
@@ -348,8 +506,15 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
             turn_id=turn.turn_id,
             attachment_ids=body.attachment_ids,
         )
+        audit_versions = None
+        if invoked_summary is not None:
+            import json as _json
+            audit_versions = _json.dumps(
+                {"skill_slug": invoked_summary.slug, "skill_version": invoked_summary.version},
+                ensure_ascii=False,
+            )
         record_audit(connection, org_id=actor.org_id, user_id=actor.user_id, action="recommendation_generated",
-                     request_id=request.state.request_id, object_id=turn.turn_id)
+                     request_id=request.state.request_id, object_id=turn.turn_id, versions_json=audit_versions)
     return turn
 
 
@@ -404,28 +569,31 @@ def conversation_history(conversation_id: Identifier, request: Request, actor: A
         _require_active_conversation(connection, scope)
         if before is None:
             rows = connection.execute(
-                """SELECT turn_id, knowledge_base_id, user_text, response_json FROM rag_recommendation_turns
+                """SELECT turn_id, knowledge_base_id, knowledge_base_ids_json, user_text, response_json
+                FROM rag_recommendation_turns
                 WHERE org_id=? AND user_id=? AND conversation_id=? ORDER BY sequence DESC LIMIT ?""",
                 (*scope, CONVERSATION_PAGE_SIZE + 1),
             ).fetchall()
             if not rows:
                 raise _conversation_not_found()
             base_id = rows[0]["knowledge_base_id"]
+            latest_kb_ids = _stored_kb_ids(rows[0])
         else:
             cursor = connection.execute(
-                """SELECT sequence, knowledge_base_id FROM rag_recommendation_turns
+                """SELECT sequence, knowledge_base_id, knowledge_base_ids_json FROM rag_recommendation_turns
                 WHERE org_id=? AND user_id=? AND conversation_id=? AND turn_id=?""", (*scope, before),
             ).fetchone()
             if cursor is None:
                 raise _conversation_not_found()
             base_id = cursor["knowledge_base_id"]
+            latest_kb_ids = _stored_kb_ids(cursor)
             rows = connection.execute(
                 """SELECT turn_id, user_text, response_json FROM rag_recommendation_turns
                 WHERE org_id=? AND user_id=? AND conversation_id=? AND sequence<?
                 ORDER BY sequence DESC LIMIT ?""", (*scope, cursor["sequence"], CONVERSATION_PAGE_SIZE + 1),
             ).fetchall()
         allowed_bases = accessible_base_ids(connection, actor)
-        visible = {_key(doc) for doc in published_documents(connection, actor.org_id, allowed_bases=allowed_bases)}
+        visible = {_key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=allowed_bases)}
         page_rows = list(reversed(rows[:CONVERSATION_PAGE_SIZE]))
         attachments_by_turn = load_attachments_by_turn(
             connection,
@@ -446,7 +614,8 @@ def conversation_history(conversation_id: Identifier, request: Request, actor: A
             attachments=turn_attachments,
         ))
     return ConversationHistory(
-        conversation_id=conversation_id, knowledge_base_id=base_id, turns=turns,
+        conversation_id=conversation_id, knowledge_base_id=base_id,
+        knowledge_base_ids=latest_kb_ids, turns=turns,
         before=turns[0].turn_id if len(rows) > CONVERSATION_PAGE_SIZE else None,
     )
 
@@ -499,11 +668,11 @@ def delete_conversation(conversation_id: Identifier, request: Request, actor: Ac
 
 @router.get("/history", response_model=list[HistoryEntry])
 def history(request: Request, actor: Actor, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0):
-    require_permission(actor, "report:read")
+    require_permission(actor, "history:read")
     with request.app.state.database.connect() as connection:
         connection.execute("BEGIN")
         allowed_bases = accessible_base_ids(connection, actor)
-        visible = {_key(doc) for doc in published_documents(connection, actor.org_id, allowed_bases=allowed_bases)}
+        visible = {_key(doc) for doc in authorized_published_documents(connection, actor, allowed_bases=allowed_bases)}
         rows = connection.execute(
             """SELECT user_text, response_json FROM rag_recommendation_turns
             WHERE org_id=? AND user_id=? AND archived=1 ORDER BY sequence DESC LIMIT ? OFFSET ?""",
@@ -534,10 +703,15 @@ def report(turn_id: Identifier, request: Request, actor: Actor):
             raise ApiProblem(404, "report_not_found", "找不到可下载的推荐报告。")
         reply = RecommendationTurn.model_validate_json(row["response_json"])
         allowed_bases = accessible_base_ids(connection, actor)
-        visible = {_key(doc): doc for doc in published_documents(connection, actor.org_id, allowed_bases=allowed_bases)}
+        visible = {_key(doc): doc for doc in authorized_published_documents(connection, actor, allowed_bases=allowed_bases)}
         if not reply.has_report or not _sources(reply) <= visible.keys():
             raise ApiProblem(404, "report_not_found", "找不到可下载的推荐报告。")
-    lines = ["# 产品推荐报告", "", "## 客户需求", "", row["user_text"], "",
+    skill_lines = (
+        ["", "## 调用技能", "", f"- {reply.invoked_skill.command} · {reply.invoked_skill.name_zh}（v{reply.invoked_skill.version}）"]
+        if reply.invoked_skill
+        else []
+    )
+    lines = ["# 产品推荐报告", "", "## 客户需求", "", row["user_text"], *skill_lines, "",
              "## 推荐型号", "", *[f"- {model}" for model in reply.models],
              "", "## 推荐说明", "", reply.answer, "", "## 手册依据", ""]
     for citation in reply.citations:
@@ -545,6 +719,7 @@ def report(turn_id: Identifier, request: Request, actor: Actor):
         location = " · ".join(part for part in (
             f"第 {citation.page} 页" if citation.page else None, citation.section,
         ) if part)
-        lines.extend([f"- {doc.filename} · {doc.version} · {location}",
+        kb_prefix = f"[{citation.knowledge_base_name}] " if citation.knowledge_base_name else ""
+        lines.extend([f"- {kb_prefix}{doc.filename} · {doc.version} · {location}",
                       *[f"  > {line}" for line in citation.excerpt.splitlines()]])
     return download_response("\n".join(lines) + "\n", f"salespilot-{turn_id}.md")

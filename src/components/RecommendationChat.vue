@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
-  IconAlertCircle, IconDatabase, IconDownload, IconFileText, IconHistory,
+  IconAlertCircle, IconBolt, IconChevronDown, IconDatabase, IconDownload, IconFileText, IconHistory,
   IconLoader2, IconMessageCircle, IconMicrophone, IconPaperclip, IconPhoto,
   IconPlayerStop, IconPlus, IconSend, IconX,
 } from "@tabler/icons-vue";
 import { ApiError } from "../api/salespilot";
 import { modelConfigs, type ActiveModel } from "../api/modelConfigs";
+import { skillsApi, type AvailableSkillView } from "../api/skills";
 import { generateUuid } from "../api/uuid";
+import { bi, locale, t } from "../i18n";
 import {
   ragWorkspace, workspaceError, type ChatAttachmentSummary, type ConversationSummary,
   type ConversationTurn, type ConversationUpdate, type KnowledgeBase, type TurnInput,
@@ -56,11 +58,28 @@ type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
 const MAX_ATTACHMENTS_PER_TURN = 5;
 
-const props = defineProps<{ visible: boolean; conversationId: string | null; accountScope: string }>();
+const props = withDefaults(defineProps<{
+  visible: boolean;
+  conversationId: string | null;
+  accountScope: string;
+  preferredBaseId?: string | null;
+  slashHintEnabled?: boolean;
+  canDownloadManuals?: boolean;
+  canExportReports?: boolean;
+}>(), {
+  preferredBaseId: null,
+  slashHintEnabled: true,
+  canDownloadManuals: true,
+  canExportReports: true,
+});
 const emit = defineEmits<{ expired: []; selectConversation: [id: string | null] }>();
 const activeModel = ref<ActiveModel | null>(null);
 const bases = ref<KnowledgeBase[]>([]);
-const baseId = ref("default");
+const basesLoaded = ref(false);
+const selectedBaseIds = ref<string[]>(["default"]);
+const kbPickerOpen = ref(false);
+const composerBox = ref<HTMLElement | null>(null);
+const primaryBaseId = computed(() => selectedBaseIds.value[0] ?? "default");
 const draftAttachments = ref<DraftAttachment[]>([]);
 const draftConversationId = ref<string | null>(null);
 const isDragOver = ref(false);
@@ -69,12 +88,29 @@ const lightboxItem = ref<ChatAttachmentSummary | null>(null);
 const lightboxDialog = ref<HTMLDialogElement | null>(null);
 const voiceState = ref<"idle" | "listening" | "transcribing">("idle");
 const voiceNotice = ref("");
+const availableSkills = ref<AvailableSkillView[]>([]);
+const selectedSkill = ref<AvailableSkillView | null>(null);
+const slashPickerOpen = ref(false);
+const activeSkillIndex = ref(0);
+const dismissedSlashToken = ref<string | null>(null);
 const canChooseBase = computed(() =>
-  !openedId.value && !loadingThread.value && !busy.value && !draftAttachments.value.length);
+  !loadingThread.value && !busy.value && !hasUploadingAttachment.value);
 const selectableBases = computed(() => bases.value.filter(base =>
   base.knowledge_base_id === "default" || base.active_index_version));
-const selectedBaseAvailable = computed(() => baseId.value === "default"
-  || selectableBases.value.some(base => base.knowledge_base_id === baseId.value));
+const selectedBaseAvailable = computed(() => {
+  if (!basesLoaded.value) return selectedBaseIds.value.length > 0;
+  return selectedBaseIds.value.some(id => selectableBases.value.some(base => base.knowledge_base_id === id));
+});
+const validSelectedBases = computed(() => {
+  const byId = new Map(selectableBases.value.map(base => [base.knowledge_base_id, base]));
+  return selectedBaseIds.value.map(id => byId.get(id)).filter((b): b is KnowledgeBase => Boolean(b));
+});
+const selectedBaseLabel = computed(() => {
+  const chosen = validSelectedBases.value;
+  if (!chosen.length) return t("chat.kbLockedOption");
+  if (chosen.length === 1) return chosen[0].name;
+  return `${chosen[0].name} · ${t("chat.kbMultiSelected", { count: chosen.length })}`;
+});
 const hasUploadingAttachment = computed(() =>
   draftAttachments.value.some(item => item.status === "uploading"));
 const readyAttachmentIds = computed(() =>
@@ -88,7 +124,27 @@ const canSend = computed(() =>
   && !hasUploadingAttachment.value
   && voiceState.value !== "transcribing"
   && selectedBaseAvailable.value
-  && (!!draft.value.trim() || readyAttachmentIds.value.length > 0));
+  && (!!draft.value.trim() || readyAttachmentIds.value.length > 0 || !!selectedSkill.value));
+const slashTokenMatch = computed(() => /^\/([a-zA-Z0-9\-]*)$/.exec(draft.value));
+const isSlashMenuOpen = computed(() =>
+  !busy.value
+  && !loadingThread.value
+  && !threadError.value
+  && (
+    slashPickerOpen.value
+    || (slashTokenMatch.value !== null && dismissedSlashToken.value !== slashTokenMatch.value[0])
+  ));
+const filteredSkills = computed(() => {
+  const token = (slashTokenMatch.value?.[1] ?? "").trim().toLowerCase();
+  if (!token) return availableSkills.value;
+  return availableSkills.value.filter(item =>
+    item.slug.toLowerCase().includes(token)
+    || item.name_zh.toLowerCase().includes(token)
+    || item.name_en.toLowerCase().includes(token)
+    || item.summary_zh.toLowerCase().includes(token)
+    || item.summary_en.toLowerCase().includes(token),
+  );
+});
 const openedId = ref<string | null>(null);
 const turns = ref<ConversationTurn[]>([]);
 const before = ref<string | null>(null);
@@ -133,8 +189,17 @@ deletionChannel?.addEventListener("message", ({ data }) => {
   if (typeof data === "string") clearDeletedConversation(data);
 });
 
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (!kbPickerOpen.value) return;
+  const target = event.target as Node | null;
+  if (composerBox.value && target && !composerBox.value.contains(target)) {
+    kbPickerOpen.value = false;
+  }
+}
+
 onBeforeUnmount(() => {
   mounted = false;
+  document.removeEventListener("pointerdown", handleDocumentPointerDown);
   narrowScreen.removeEventListener("change", updateWidth);
   clearTimeout(searchTimer);
   deletionChannel?.close();
@@ -153,12 +218,28 @@ function syncInputHeight() {
 }
 
 onMounted(() => {
+  document.addEventListener("pointerdown", handleDocumentPointerDown);
   void nextTick(syncInputHeight);
 });
 
 watch(draft, () => {
+  if (dismissedSlashToken.value !== null && slashTokenMatch.value?.[0] !== dismissedSlashToken.value) {
+    dismissedSlashToken.value = null;
+  }
   void nextTick(syncInputHeight);
 }, { flush: "post" });
+
+watch(filteredSkills, items => {
+  if (activeSkillIndex.value >= items.length) {
+    activeSkillIndex.value = Math.max(0, items.length - 1);
+  }
+});
+
+watch(() => props.accountScope, () => {
+  selectedSkill.value = null;
+  slashPickerOpen.value = false;
+  if (props.visible) void refreshSkills();
+});
 
 function showError(failure: unknown) {
   return workspaceError(failure, () => { if (mounted) emit("expired"); });
@@ -173,13 +254,103 @@ async function refreshModel() {
   }
 }
 
+function defaultBaseForAccount(): string {
+  const options = selectableBases.value;
+  if (props.preferredBaseId && options.some(b => b.knowledge_base_id === props.preferredBaseId)) {
+    return props.preferredBaseId;
+  }
+  if (options.some(b => b.knowledge_base_id === "default")) {
+    return "default";
+  }
+  return options[0]?.knowledge_base_id ?? "default";
+}
+
 async function refreshBases() {
   try {
     const available = await ragWorkspace.knowledgeBases();
-    if (mounted) bases.value = available ?? [];
+    if (!mounted) return;
+    bases.value = available ?? [];
+    basesLoaded.value = true;
+    const validIds = new Set(selectableBases.value.map(b => b.knowledge_base_id));
+    if (!openedId.value && !selectedBaseIds.value.some(id => validIds.has(id))) {
+      selectedBaseIds.value = [defaultBaseForAccount()];
+    }
   } catch (failure) {
     if (mounted && failure instanceof ApiError && failure.status === 401) emit("expired");
   }
+}
+
+function toggleKbPicker() {
+  if (!canChooseBase.value) return;
+  slashPickerOpen.value = false;
+  kbPickerOpen.value = !kbPickerOpen.value;
+  if (kbPickerOpen.value) void refreshBases();
+}
+
+function toggleBaseSelection(kbId: string) {
+  const exists = selectedBaseIds.value.includes(kbId);
+  if (exists) {
+    if (selectedBaseIds.value.length <= 1) return;
+    selectedBaseIds.value = selectedBaseIds.value.filter(id => id !== kbId);
+  } else {
+    const ordered = selectableBases.value
+      .map(b => b.knowledge_base_id)
+      .filter(id => id === kbId || selectedBaseIds.value.includes(id));
+    selectedBaseIds.value = ordered.length ? ordered : [...selectedBaseIds.value, kbId];
+  }
+}
+
+function selectAllBases() {
+  const all = selectableBases.value.map(b => b.knowledge_base_id);
+  if (all.length) selectedBaseIds.value = all;
+}
+
+function resetDefaultBase() {
+  selectedBaseIds.value = [defaultBaseForAccount()];
+}
+
+async function refreshSkills() {
+  try {
+    const res = await skillsApi.available();
+    if (!mounted) return;
+    availableSkills.value = res.skills ?? [];
+    if (selectedSkill.value) {
+      const updated = availableSkills.value.find(item => item.skill_id === selectedSkill.value?.skill_id) ?? null;
+      selectedSkill.value = updated;
+    }
+  } catch (failure) {
+    if (mounted && failure instanceof ApiError && failure.status === 401) emit("expired");
+  }
+}
+
+function chooseSkill(skill: AvailableSkillView) {
+  selectedSkill.value = skill;
+  slashPickerOpen.value = false;
+  dismissedSlashToken.value = null;
+  if (/^\/[a-zA-Z0-9\-]*$/.test(draft.value)) {
+    draft.value = "";
+  }
+  void nextTick(() => {
+    syncInputHeight();
+    input.value?.focus();
+  });
+}
+
+function toggleSlashPicker() {
+  if (busy.value || loadingThread.value || threadError.value) return;
+  kbPickerOpen.value = false;
+  slashPickerOpen.value = !slashPickerOpen.value;
+  if (slashPickerOpen.value) {
+    activeSkillIndex.value = 0;
+    void refreshSkills();
+  }
+}
+
+function dismissSlashMenu() {
+  if (slashTokenMatch.value) {
+    dismissedSlashToken.value = slashTokenMatch.value[0];
+  }
+  slashPickerOpen.value = false;
 }
 
 async function scrollToLatest() {
@@ -200,14 +371,19 @@ async function loadThread(id: string | null, keepDraft = false) {
     draft.value = "";
     error.value = "";
     attempt = null;
-    baseId.value = "default";
+    selectedSkill.value = null;
+    slashPickerOpen.value = false;
+    kbPickerOpen.value = false;
+    selectedBaseIds.value = [defaultBaseForAccount()];
     clearDraftAttachments(true);
   }
   if (!id) return;
   try {
     const thread = await ragWorkspace.conversation(id);
     if (version !== threadVersion) return;
-    baseId.value = thread.knowledge_base_id ?? "default";
+    selectedBaseIds.value = thread.knowledge_base_ids?.length
+      ? [...thread.knowledge_base_ids]
+      : [thread.knowledge_base_id ?? "default"];
     turns.value = thread.turns;
     before.value = thread.before;
     loadingThread.value = false;
@@ -300,7 +476,7 @@ async function updateHistoryItem(id: string, changes: ConversationUpdate | null)
       deletionChannel?.postMessage(id);
     } else {
       await ragWorkspace.updateConversation(id, changes);
-      if (mounted) await loadHistory();
+      if (mounted && historyOpen.value) await loadHistory();
     }
   } catch (failure) {
     if (mounted) historyError.value = showError(failure);
@@ -336,16 +512,20 @@ watch(() => props.conversationId, id => {
 watch(() => props.visible, visible => {
   if (!visible) {
     closeHistory(false);
+    slashPickerOpen.value = false;
+    kbPickerOpen.value = false;
     return;
   }
   void refreshModel();
   void refreshBases();
+  void refreshSkills();
   if (openedId.value && !busy.value && !loadingThread.value) void loadThread(openedId.value, true);
   void nextTick(syncInputHeight);
 });
 if (props.visible) {
   void refreshModel();
   void refreshBases();
+  void refreshSkills();
 }
 
 function restoreConversation(id: string) {
@@ -387,6 +567,16 @@ function revokePreview(item: DraftAttachment) {
   }
 }
 
+const deletingAttachmentIds = new Set<string>();
+
+function deleteDraftAttachmentRemote(attachmentId?: string | null) {
+  if (!attachmentId || deletingAttachmentIds.has(attachmentId)) return;
+  deletingAttachmentIds.add(attachmentId);
+  void ragWorkspace.deleteChatAttachment(attachmentId).catch(() => {}).finally(() => {
+    deletingAttachmentIds.delete(attachmentId);
+  });
+}
+
 function clearDraftAttachments(deleteRemote = false) {
   const items = draftAttachments.value.splice(0);
   draftConversationId.value = null;
@@ -394,9 +584,7 @@ function clearDraftAttachments(deleteRemote = false) {
   isDragOver.value = false;
   for (const item of items) {
     revokePreview(item);
-    if (deleteRemote && item.server?.attachment_id) {
-      void ragWorkspace.deleteChatAttachment(item.server.attachment_id).catch(() => {});
-    }
+    if (deleteRemote) deleteDraftAttachmentRemote(item.server?.attachment_id);
   }
 }
 
@@ -474,7 +662,7 @@ async function addFiles(fileList: FileList | File[]) {
     error.value = "";
   }
   const targetConvId = resolveTargetConversationId();
-  const knowledgeBase = baseId.value || "default";
+  const knowledgeBase = primaryBaseId.value;
   await Promise.all(accepted.map(async file => {
     const localId = generateUuid();
     const kind = inferAttachmentKind(file);
@@ -494,9 +682,7 @@ async function addFiles(fileList: FileList | File[]) {
       const uploaded = await ragWorkspace.uploadChatAttachment(file, targetConvId, knowledgeBase);
       const current = draftAttachments.value.find(item => item.localId === localId);
       if (!mounted || !current) {
-        if (uploaded.attachment_id) {
-          void ragWorkspace.deleteChatAttachment(uploaded.attachment_id).catch(() => {});
-        }
+        deleteDraftAttachmentRemote(uploaded.attachment_id);
         return;
       }
       current.server = uploaded;
@@ -521,9 +707,7 @@ function removeDraftAttachment(localId: string) {
   if (index === -1) return;
   const [removed] = draftAttachments.value.splice(index, 1);
   revokePreview(removed);
-  if (removed.server?.attachment_id) {
-    void ragWorkspace.deleteChatAttachment(removed.server.attachment_id).catch(() => {});
-  }
+  deleteDraftAttachmentRemote(removed.server?.attachment_id);
   if (!draftAttachments.value.length && !openedId.value && !props.conversationId) {
     draftConversationId.value = null;
   }
@@ -758,8 +942,9 @@ function onLightboxBackdropClick(event: MouseEvent) {
 async function send() {
   const text = draft.value.trim();
   const attachmentIds = readyAttachmentIds.value;
+  const activeSkill = selectedSkill.value;
   if (
-    (!text && !attachmentIds.length)
+    (!text && !attachmentIds.length && !activeSkill)
     || busy.value
     || loadingThread.value
     || threadError.value
@@ -770,20 +955,31 @@ async function send() {
     return;
   }
   if (voiceState.value === "listening") stopVoiceSession(false);
+  slashPickerOpen.value = false;
+  kbPickerOpen.value = false;
   const id = props.conversationId;
   const targetConvId = resolveTargetConversationId();
+  const validSet = new Set(selectableBases.value.map(b => b.knowledge_base_id));
+  const chosenKbs = selectedBaseIds.value.filter(kb => validSet.has(kb));
+  const targetKbs = chosenKbs.length ? chosenKbs : [defaultBaseForAccount()];
   if (
     !attempt
     || attempt.text !== text
-    || (attempt.knowledge_base_id ?? "default") !== baseId.value
+    || attempt.knowledge_base_id !== targetKbs[0]
+    || JSON.stringify(attempt.knowledge_base_ids ?? []) !== JSON.stringify(targetKbs)
+    || attempt.locale !== locale.value
+    || attempt.skill_id !== activeSkill?.skill_id
     || JSON.stringify(attempt.attachment_ids ?? []) !== JSON.stringify(attachmentIds)
   ) {
     attempt = {
       conversation_id: targetConvId,
       client_request_id: generateUuid(),
       text,
-      knowledge_base_id: baseId.value === "default" ? undefined : baseId.value,
+      knowledge_base_id: targetKbs[0],
+      knowledge_base_ids: targetKbs,
       attachment_ids: attachmentIds.length ? [...attachmentIds] : undefined,
+      skill_id: activeSkill?.skill_id,
+      locale: locale.value,
     };
   }
   const body = attempt;
@@ -795,7 +991,9 @@ async function send() {
     const reply = await ragWorkspace.sendTurn(body, controller.signal);
     if (!mounted || controller.signal.aborted || props.conversationId !== id) return;
     openedId.value = reply.conversation_id;
-    const displayText = text || "请结合上传的附件进行产品选型或技术分析。";
+    const displayText = activeSkill
+      ? `${activeSkill.command}${text ? " " + text : ""}`
+      : (text || "请结合上传的附件进行产品选型或技术分析。");
     turns.value.push({
       turn_id: reply.turn_id,
       text: displayText,
@@ -803,6 +1001,7 @@ async function send() {
       reply,
     });
     draft.value = "";
+    selectedSkill.value = null;
     attempt = null;
     clearDraftAttachments(false);
     if (id !== reply.conversation_id) emit("selectConversation", reply.conversation_id);
@@ -811,6 +1010,14 @@ async function send() {
   } catch (failure) {
     if (!mounted || controller.signal.aborted || props.conversationId !== id) return;
     if (failure instanceof ApiError && failure.code === "recommendation_sources_changed") attempt = null;
+    if (
+      failure instanceof ApiError
+      && (failure.code === "skill_not_published" || failure.code === "skill_forbidden" || failure.code === "skill_not_found")
+    ) {
+      selectedSkill.value = null;
+      attempt = null;
+      void refreshSkills();
+    }
     if (failure instanceof ApiError && failure.code === "conversation_knowledge_base_conflict" && id) {
       void loadThread(id, true);
     }
@@ -833,6 +1040,42 @@ function sendOnEnter(event: KeyboardEvent) {
   event.preventDefault();
   void send();
 }
+
+function onTextareaKeydown(event: KeyboardEvent) {
+  if (isSlashMenuOpen.value) {
+    const items = filteredSkills.value;
+    if (event.key === "ArrowDown" && items.length) {
+      event.preventDefault();
+      activeSkillIndex.value = (activeSkillIndex.value + 1) % items.length;
+      return;
+    }
+    if (event.key === "ArrowUp" && items.length) {
+      event.preventDefault();
+      activeSkillIndex.value = (activeSkillIndex.value - 1 + items.length) % items.length;
+      return;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && !event.isComposing && event.keyCode !== 229) {
+      if (items[activeSkillIndex.value]) {
+        event.preventDefault();
+        chooseSkill(items[activeSkillIndex.value]);
+        return;
+      }
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      dismissSlashMenu();
+      return;
+    }
+  }
+  if (kbPickerOpen.value && event.key === "Escape") {
+    event.preventDefault();
+    kbPickerOpen.value = false;
+    return;
+  }
+  if (event.key === "Enter") {
+    sendOnEnter(event);
+  }
+}
 </script>
 
 <template>
@@ -841,8 +1084,8 @@ function sendOnEnter(event: KeyboardEvent) {
       ref="historyDrawer" class="chat-history" aria-labelledby="chat-history-title" @cancel.prevent="closeHistory()">
       <div class="chat-history-layout">
         <div class="chat-history-header">
-          <h2 id="chat-history-title">聊天历史</h2>
-          <button class="icon-button" type="button" aria-label="关闭聊天历史" autofocus @click="closeHistory()">
+          <h2 id="chat-history-title">{{ t("chat.historyDrawerTitle") }}</h2>
+          <button class="icon-button" type="button" :aria-label="t('chat.closeHistoryAria')" autofocus @click="closeHistory()">
             <IconX :size="16" aria-hidden="true" />
           </button>
         </div>
@@ -852,21 +1095,21 @@ function sendOnEnter(event: KeyboardEvent) {
           <ConversationHistoryList v-model:search="historyQuery" :items="historyItems" :selected-id="openedId"
             :selecting-disabled="busy" :mutating="historyMutating" @open="restoreConversation"
             @update="updateHistoryItem" @remove="updateHistoryItem($event, null)" />
-          <button v-if="historyError" class="text-button" type="button" @click="loadHistory()">刷新会话</button>
+          <button v-if="historyError" class="text-button" type="button" @click="loadHistory()">{{ t("chat.refreshHistory") }}</button>
           <p v-else-if="!historyItems.length" class="muted chat-history-empty" role="status">
-            {{ historyBusy ? "正在加载聊天历史…" : historyQuery.trim() ? "没有找到匹配的会话。" :
-              "发送消息后，会话会显示在这里。" }}
+            {{ historyBusy ? t("chat.historyLoading") : historyQuery.trim() ? t("chat.historyNoMatch") :
+              t("chat.historyEmpty") }}
           </p>
           <button v-if="historyOffset !== null && !historyError" class="text-button" type="button"
-            :disabled="historyBusy" @click="loadHistory(true)">加载更多会话</button>
+            :disabled="historyBusy" @click="loadHistory(true)">{{ t("chat.loadMoreHistory") }}</button>
         </div>
       </div>
     </component>
-    <section class="chat-panel" aria-label="选型对话">
+    <section class="chat-panel" :aria-label="t('nav.selection')">
       <div class="chat-header">
         <div class="chat-header-inner">
           <div class="chat-agent-heading">
-            <strong><IconMessageCircle :size="17" :stroke="1.8" aria-hidden="true" /> 选型与技术支持 Agent</strong>
+            <strong><IconMessageCircle :size="17" :stroke="1.8" aria-hidden="true" /> {{ t("chat.agentTitle") }}</strong>
             <span v-if="activeModel" class="chat-model-label"
               :title="activeModel.model_id ? `${activeModel.name} · ${activeModel.model_id}` : activeModel.name">
               {{ activeModel.name }}<template v-if="activeModel.model_id"> · {{ activeModel.model_id }}</template>
@@ -877,46 +1120,60 @@ function sendOnEnter(event: KeyboardEvent) {
               type="button" :aria-expanded="historyOpen"
               :aria-controls="historyOpen ? 'chat-history' : undefined" :aria-haspopup="narrow ? 'dialog' : undefined"
               @click="toggleHistory">
-              <IconHistory :size="15" aria-hidden="true" /> <span>聊天历史</span>
+              <IconHistory :size="15" aria-hidden="true" /> <span>{{ t("chat.historyBtn") }}</span>
             </button>
             <button class="text-button chat-new-btn" type="button" :disabled="busy" @click="reset()">
-              <IconPlus :size="15" aria-hidden="true" /> <span>新对话</span>
+              <IconPlus :size="15" aria-hidden="true" /> <span>{{ t("chat.newChatBtn") }}</span>
             </button>
           </div>
         </div>
       </div>
-      <div ref="transcript" class="chat-transcript" role="log" aria-label="对话消息">
+      <div ref="transcript" class="chat-transcript" role="log" :aria-label="t('nav.selection')">
         <div class="chat-messages">
-          <div v-if="loadingThread" class="chat-empty muted" role="status">正在加载对话…</div>
+          <div v-if="loadingThread" class="chat-empty muted" role="status">{{ t("chat.loadingThread") }}</div>
           <div v-else-if="threadError" class="chat-empty">
             <p role="alert">{{ threadError }}</p>
-            <button class="text-button" type="button" @click="loadThread(openedId, true)">重试</button>
+            <button class="text-button" type="button" @click="loadThread(openedId, true)">{{ t("common.retry") }}</button>
           </div>
           <div v-else-if="!turns.length" class="chat-empty">
             <IconMessageCircle :size="26" :stroke="1.6" aria-hidden="true" />
-            <h2>需要产品选型或技术支持？</h2>
-            <p>支持文字描述、语音输入或上传客户参数表 / 现场故障截图，Agent 会结合已发布的资料库查找匹配型号、技术参数与排查依据。</p>
+            <h2>{{ t("chat.emptyHeading") }}</h2>
+            <p>{{ t("chat.emptyDesc") }}</p>
+            <div v-if="availableSkills.length && slashHintEnabled" class="chat-empty-skills">
+              <button
+                v-for="skill in availableSkills.slice(0, 5)"
+                :key="skill.skill_id"
+                type="button"
+                class="chat-empty-skill-chip"
+                :title="locale === 'en-US' ? skill.summary_en : skill.summary_zh"
+                @click="chooseSkill(skill)"
+              >
+                <IconBolt :size="13" aria-hidden="true" />
+                <code>{{ skill.command }}</code>
+                <span>{{ locale === "en-US" ? skill.name_en : skill.name_zh }}</span>
+              </button>
+            </div>
           </div>
           <div v-if="before" class="chat-older">
             <p v-if="olderError" class="b1-error" role="alert">{{ olderError }}</p>
             <button class="text-button" type="button" :disabled="loadingOlder" @click="loadOlder">
-              {{ loadingOlder ? "正在加载…" : "加载更早的消息" }}
+              {{ loadingOlder ? t("chat.loadingOlder") : t("chat.loadOlder") }}
             </button>
           </div>
           <div v-for="turn in turns" :key="turn.turn_id" class="chat-turn">
             <div class="chat-user">
-              <span class="chat-speaker">你</span>
+              <span class="chat-speaker">{{ t("chat.speakerUser") }}</span>
               <p>{{ turn.text }}</p>
               <div v-if="turnAttachments(turn).length" class="chat-user-attachments">
                 <template v-for="att in turnAttachments(turn)" :key="att.attachment_id">
                   <button v-if="att.kind === 'image'" class="chat-user-thumb" type="button"
-                    :title="`点击查看大图：${att.filename}`" @click="openLightbox(att)">
+                    :title="bi('点击查看大图：', 'Preview image: ') + att.filename" @click="openLightbox(att)">
                     <img :src="ragWorkspace.chatAttachmentContentUrl(att.attachment_id)" :alt="att.filename"
                       loading="lazy" />
                     <span class="chat-user-thumb-name">{{ att.filename }}</span>
                   </button>
                   <button v-else class="chat-user-file-chip" type="button"
-                    :title="`下载附件：${att.filename}`" @click="ragWorkspace.downloadChatAttachment(att)">
+                    :title="bi('下载附件：', 'Download attachment: ') + att.filename" @click="ragWorkspace.downloadChatAttachment(att)">
                     <IconFileText :size="15" aria-hidden="true" />
                     <span class="chat-user-file-name">{{ att.filename }}</span>
                     <span class="chat-user-file-size">{{ formatBytes(att.size_bytes) }}</span>
@@ -926,19 +1183,109 @@ function sendOnEnter(event: KeyboardEvent) {
               </div>
             </div>
             <div class="chat-agent">
-              <span class="chat-speaker">选型与技术支持 Agent</span>
-              <RecommendationReply v-if="turn.reply" :reply="turn.reply" @expired="emit('expired')" />
-              <p v-else class="chat-unavailable muted">依据资料已无法访问，原回复及附件不可用。</p>
+              <span class="chat-speaker">{{ t("chat.speakerAgent") }}</span>
+              <RecommendationReply v-if="turn.reply" :reply="turn.reply"
+                :can-download-manuals="canDownloadManuals"
+                :can-export-reports="canExportReports"
+                @expired="emit('expired')" />
+              <p v-else class="chat-unavailable muted">{{ t("chat.unavailableReply") }}</p>
             </div>
           </div>
         </div>
       </div>
       <form class="chat-composer" @submit.prevent="send">
         <div class="chat-composer-inner">
-          <div class="chat-composer-box"
+          <div ref="composerBox" class="chat-composer-box"
             :class="{ 'is-disabled': loadingThread || !!threadError, 'is-busy': busy, 'is-dragover': isDragOver }"
             @dragenter.prevent="onDragEnter" @dragover.prevent="onDragOver"
             @dragleave="onDragLeave" @drop.prevent="onDrop">
+            <!-- 斜杠 Skill 快捷命令浮层 -->
+            <div v-if="isSlashMenuOpen" class="chat-slash-popover" role="listbox" :aria-label="t('chat.slashMenuTitle')">
+              <div class="chat-slash-popover-head">
+                <span>{{ t("chat.slashMenuTitle") }}</span>
+                <button class="icon-button" type="button" :aria-label="t('common.close')" @click="dismissSlashMenu">
+                  <IconX :size="14" aria-hidden="true" />
+                </button>
+              </div>
+              <div v-if="filteredSkills.length" class="chat-slash-popover-list">
+                <button
+                  v-for="(skill, idx) in filteredSkills"
+                  :key="skill.skill_id"
+                  type="button"
+                  role="option"
+                  :aria-selected="idx === activeSkillIndex"
+                  class="chat-slash-option"
+                  :class="{ 'is-active': idx === activeSkillIndex }"
+                  @mousedown.prevent="chooseSkill(skill)"
+                  @mouseenter="activeSkillIndex = idx"
+                >
+                  <div class="chat-slash-option-main">
+                    <code class="chat-slash-cmd">{{ skill.command }}</code>
+                    <strong>{{ locale === "en-US" ? skill.name_en : skill.name_zh }}</strong>
+                    <span class="chat-slash-ver">v{{ skill.active_version }}</span>
+                    <span v-if="skill.mcp_tool_count > 0" class="chat-slash-mcp">MCP</span>
+                  </div>
+                  <span class="chat-slash-option-desc">
+                    {{ locale === "en-US" ? (skill.summary_en || skill.summary_zh) : (skill.summary_zh || skill.summary_en) }}
+                  </span>
+                </button>
+              </div>
+              <p v-else class="chat-slash-empty muted">{{ t("chat.slashMenuEmpty") }}</p>
+            </div>
+
+            <!-- 跨多知识库联合检索选择浮层 -->
+            <div v-if="kbPickerOpen && selectableBases.length" class="chat-kb-popover" role="dialog"
+              :aria-label="t('chat.kbPopoverTitle')">
+              <div class="chat-kb-popover-head">
+                <div>
+                  <strong>{{ t("chat.kbPopoverTitle") }}</strong>
+                  <p class="muted">{{ t("chat.kbPopoverHint") }}</p>
+                </div>
+                <div class="chat-kb-popover-actions">
+                  <button class="text-button" type="button" @click="selectAllBases">{{ t("chat.kbSelectAll") }}</button>
+                  <button class="text-button" type="button" @click="resetDefaultBase">{{ t("chat.kbResetDefault") }}</button>
+                  <button class="icon-button" type="button" :aria-label="t('common.close')" @click="kbPickerOpen = false">
+                    <IconX :size="14" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div class="chat-kb-popover-list">
+                <label v-for="base in selectableBases" :key="base.knowledge_base_id" class="chat-kb-option"
+                  :class="{ 'is-selected': selectedBaseIds.includes(base.knowledge_base_id) }">
+                  <input
+                    type="checkbox"
+                    :checked="selectedBaseIds.includes(base.knowledge_base_id)"
+                    :disabled="selectedBaseIds.includes(base.knowledge_base_id) && selectedBaseIds.length <= 1"
+                    @change="toggleBaseSelection(base.knowledge_base_id)"
+                  />
+                  <span class="chat-kb-option-body">
+                    <strong>{{ base.name }}</strong>
+                    <small v-if="base.description" class="muted">{{ base.description }}</small>
+                  </span>
+                  <code class="chat-kb-option-id">{{ base.knowledge_base_id }}</code>
+                </label>
+              </div>
+            </div>
+
+            <!-- 已选定技能胶囊 -->
+            <div v-if="selectedSkill" class="chat-selected-skill-bar">
+              <span class="chat-selected-skill-pill">
+                <IconBolt :size="14" aria-hidden="true" />
+                <code>{{ selectedSkill.command }}</code>
+                <span>{{ locale === "en-US" ? selectedSkill.name_en : selectedSkill.name_zh }}</span>
+                <small>v{{ selectedSkill.active_version }}</small>
+              </span>
+              <button
+                type="button"
+                class="icon-button"
+                :aria-label="t('chat.removeSkillAria')"
+                :disabled="busy"
+                @click="selectedSkill = null"
+              >
+                <IconX :size="14" aria-hidden="true" />
+              </button>
+            </div>
+
             <input ref="fileInput" class="visually-hidden" type="file" multiple
               accept="image/png,image/jpeg,image/webp,.pdf,.docx,.pptx,.xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md,.markdown,.html,.htm,.json"
               @change="onFileInputChange" />
@@ -969,55 +1316,73 @@ function sendOnEnter(event: KeyboardEvent) {
               </div>
             </div>
             <label class="chat-input-field">
-              <span class="visually-hidden">客户需求 / 技术问题</span>
+              <span class="visually-hidden">{{ bi("客户需求 / 技术问题", "Requirements / Technical Inquiry") }}</span>
               <textarea ref="input" v-model="draft" maxlength="4000" rows="2"
                 :readonly="busy || loadingThread || !!threadError"
-                placeholder="输入产品选型需求或现场故障问题，支持粘贴 / 拖拽图片与文档，或点击语音输入…"
-                @input="syncInputHeight" @paste="handlePaste" @keydown.enter="sendOnEnter"></textarea>
+                :placeholder="t('chat.inputPlaceholder')"
+                @input="syncInputHeight" @paste="handlePaste" @keydown="onTextareaKeydown"></textarea>
             </label>
             <p v-if="voiceNotice" class="chat-voice-notice" role="status">{{ voiceNotice }}</p>
             <div class="chat-composer-toolbar">
               <div class="chat-composer-tools">
+                <button
+                  class="chat-tool-btn chat-skill-trigger"
+                  :class="{ 'is-active': slashPickerOpen }"
+                  type="button"
+                  :disabled="busy || loadingThread || !!threadError || !availableSkills.length"
+                  :title="t('chat.skillBtnTitle')"
+                  :aria-expanded="isSlashMenuOpen"
+                  @click="toggleSlashPicker"
+                >
+                  <IconBolt :size="15" aria-hidden="true" />
+                  <span>{{ t("chat.skillBtn") }}</span>
+                </button>
                 <button class="chat-tool-btn" type="button"
                   :disabled="busy || loadingThread || !!threadError || draftAttachments.length >= MAX_ATTACHMENTS_PER_TURN"
-                  title="上传客户需求表、技术规格书或现场故障截图（支持 PNG/JPG/WEBP/PDF/DOCX/XLSX/PPTX/TXT）"
+                  :title="bi('上传客户需求表、技术规格书或现场故障截图（支持 PNG/JPG/WEBP/PDF/DOCX/XLSX/PPTX/TXT）', 'Upload requirements, spec sheets, or screenshots (PNG/JPG/WEBP/PDF/DOCX/XLSX/PPTX/TXT)')"
                   @click="triggerFilePicker">
                   <IconPaperclip :size="15" aria-hidden="true" />
-                  <span>附件</span>
+                  <span>{{ t("chat.attachmentBtn") }}</span>
                 </button>
                 <button class="chat-tool-btn chat-voice-btn"
                   :class="{ 'is-recording': voiceState === 'listening', 'is-transcribing': voiceState === 'transcribing' }"
                   type="button"
                   :disabled="busy || loadingThread || !!threadError || voiceState === 'transcribing'"
                   :aria-pressed="voiceState === 'listening'"
-                  :title="voiceState === 'listening' ? '点击停止语音输入' : '点击开始语音输入'"
+                  :title="voiceState === 'listening' ? bi('点击停止语音输入', 'Stop voice input') : bi('点击开始语音输入', 'Start voice input')"
                   @click="toggleVoice">
                   <IconPlayerStop v-if="voiceState === 'listening'" :size="15" aria-hidden="true" />
                   <IconLoader2 v-else-if="voiceState === 'transcribing'" :size="15" class="is-spinning" aria-hidden="true" />
                   <IconMicrophone v-else :size="15" aria-hidden="true" />
-                  <span>{{ voiceState === "listening" ? "停止" : voiceState === "transcribing" ? "转写中" : "语音" }}</span>
+                  <span>{{ voiceState === "listening" ? t("chat.voiceStopBtn") : voiceState === "transcribing" ? t("chat.voiceTranscribingBtn") : t("chat.voiceBtn") }}</span>
                 </button>
-                <label v-if="bases.length || baseId !== 'default'" class="chat-kb-select"
-                  :class="{ 'is-locked': !canChooseBase }">
-                  <IconDatabase :size="15" :stroke="1.8" class="chat-kb-icon" aria-hidden="true" />
-                  <span class="chat-kb-prefix">知识库</span>
-                  <select v-model="baseId" name="chat-knowledge-base" aria-label="知识库" :disabled="!canChooseBase">
-                    <option v-if="!selectedBaseAvailable" :value="baseId">原知识库当前不可用</option>
-                    <option v-for="base in selectableBases" :key="base.knowledge_base_id"
-                      :value="base.knowledge_base_id">
-                      {{ base.name }}
-                    </option>
-                  </select>
-                </label>
-                <span v-if="busy" class="chat-busy-status" role="status">正在检索资料并生成回复…</span>
+                <div v-if="bases.length || primaryBaseId !== 'default'" class="chat-kb-picker-wrap">
+                  <button
+                    class="chat-kb-trigger"
+                    :class="{ 'is-open': kbPickerOpen, 'is-multi': validSelectedBases.length > 1, 'is-locked': !canChooseBase }"
+                    type="button"
+                    name="chat-knowledge-base"
+                    :aria-label="t('chat.kbPrefix')"
+                    :aria-expanded="kbPickerOpen"
+                    :disabled="!canChooseBase"
+                    @click="toggleKbPicker"
+                  >
+                    <IconDatabase :size="15" :stroke="1.8" class="chat-kb-icon" aria-hidden="true" />
+                    <span class="chat-kb-prefix">{{ t("chat.kbPrefix") }}</span>
+                    <span class="chat-kb-trigger-label">{{ selectedBaseLabel }}</span>
+                    <span v-if="validSelectedBases.length > 1" class="chat-kb-count-badge">{{ validSelectedBases.length }}</span>
+                    <IconChevronDown :size="14" aria-hidden="true" class="chat-kb-chevron" />
+                  </button>
+                </div>
+                <span v-if="busy" class="chat-busy-status" role="status">{{ t("chat.busyStatus") }}</span>
               </div>
               <div class="chat-composer-submit">
-                <span v-if="!busy" class="chat-shortcut-hint">Enter 发送 · Shift+Enter 换行</span>
+                <span v-if="!busy && slashHintEnabled" class="chat-shortcut-hint">{{ t("chat.shortcutHint") }}</span>
                 <button class="primary-button chat-send-btn" :class="{ 'is-busy': busy, 'is-ready': canSend }"
                   type="submit" :disabled="!canSend" :aria-busy="busy || undefined">
                   <IconLoader2 v-if="busy" :size="16" class="is-spinning" aria-hidden="true" />
                   <IconSend v-else :size="15" aria-hidden="true" />
-                  <span>{{ busy ? "生成中…" : "发送" }}</span>
+                  <span>{{ busy ? t("chat.sendingBtn") : t("chat.sendBtn") }}</span>
                 </button>
               </div>
             </div>

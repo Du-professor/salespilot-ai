@@ -2,6 +2,7 @@
 import { computed, nextTick, ref } from "vue";
 import { IconDots, IconPencil, IconPin, IconPinnedOff, IconSearch, IconTrash } from "@tabler/icons-vue";
 import type { ConversationSummary, ConversationUpdate } from "../api/ragWorkspace";
+import { bi, formatDateTime, t } from "../i18n";
 
 const props = defineProps<{
   items: ConversationSummary[];
@@ -22,7 +23,6 @@ const renameValue = ref<string | null>(null);
 const list = ref<HTMLElement | null>(null);
 let menuButton: HTMLButtonElement | null = null;
 
-const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric" });
 const sections = computed(() => {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -30,13 +30,18 @@ const sections = computed(() => {
   yesterday.setDate(yesterday.getDate() - 1);
   const week = new Date(today);
   week.setDate(week.getDate() - 6);
+  const pinnedLabel = t("chat.groupPinned");
+  const todayLabel = t("chat.groupToday");
+  const yesterdayLabel = t("chat.groupYesterday");
+  const weekLabel = t("chat.groupWeek");
+  const earlierLabel = t("chat.groupEarlier");
   const groups = new Map<string, ConversationSummary[]>([
-    ["置顶", []], ["今天", []], ["昨天", []], ["过去 7 天", []], ["更早", []],
+    [pinnedLabel, []], [todayLabel, []], [yesterdayLabel, []], [weekLabel, []], [earlierLabel, []],
   ]);
   for (const item of props.items) {
     const updated = new Date(item.updated_at);
-    const label = item.pinned ? "置顶" : updated >= today ? "今天" : updated >= yesterday ? "昨天" :
-      updated >= week ? "过去 7 天" : "更早";
+    const label = item.pinned ? pinnedLabel : updated >= today ? todayLabel : updated >= yesterday ? yesterdayLabel :
+      updated >= week ? weekLabel : earlierLabel;
     groups.get(label)?.push(item);
   }
   return [...groups].filter(([, items]) => items.length);
@@ -79,7 +84,11 @@ function togglePin(item: ConversationSummary) {
 }
 
 function remove(item: ConversationSummary) {
-  if (!window.confirm(`删除会话「${item.title}」？聊天消息和续聊上下文将被清理。已归档的推荐和报告仍可在产品推荐历史记录中查看。`)) return;
+  const msg = bi(
+    `删除会话「${item.title}」？聊天消息和续聊上下文将被清理。已归档的推荐和报告仍可在产品推荐历史记录中查看。`,
+    `Delete conversation "${item.title}"? Chat messages and context will be cleared, while archived reports remain in Recommendation History.`,
+  );
+  if (!window.confirm(msg)) return;
   closeMenu();
   emit("remove", item.conversation_id);
 }
@@ -88,7 +97,7 @@ function remove(item: ConversationSummary) {
 <template>
   <label class="chat-history-search">
     <IconSearch :size="16" aria-hidden="true" />
-    <input type="search" aria-label="搜索聊天历史" placeholder="搜索会话" maxlength="160"
+    <input type="search" :aria-label="t('chat.searchHistoryAria')" :placeholder="t('chat.searchHistoryPlaceholder')" maxlength="160"
       :value="search" @input="closeMenu(); emit('update:search', ($event.target as HTMLInputElement).value)" />
   </label>
   <div ref="list">
@@ -101,32 +110,32 @@ function remove(item: ConversationSummary) {
               :aria-current="selectedId === item.conversation_id ? 'true' : undefined"
               :title="item.title" @click="closeMenu(); emit('open', item.conversation_id)">
               <span>{{ item.title }}</span>
-              <time :datetime="item.updated_at">{{ dateFormat.format(new Date(item.updated_at)) }}</time>
+              <time :datetime="item.updated_at">{{ formatDateTime(item.updated_at, { month: "short", day: "numeric" }) }}</time>
             </button>
             <button type="button" class="chat-history-menu-button icon-button" :disabled="mutating"
-              :aria-label="'会话操作：' + item.title" :aria-expanded="menuId === item.conversation_id"
+              :aria-label="bi('会话操作：', 'Actions: ') + item.title" :aria-expanded="menuId === item.conversation_id"
               @click="toggleMenu(item, $event)">
               <IconDots :size="17" aria-hidden="true" />
             </button>
           </div>
           <div v-if="menuId === item.conversation_id" class="chat-history-menu" @keydown.esc.stop.prevent="closeMenu(true)">
             <form v-if="renameValue !== null" @submit.prevent="saveRename(item)">
-              <input v-model="renameValue" class="chat-rename-input" aria-label="会话名称" maxlength="160" required />
+              <input v-model="renameValue" class="chat-rename-input" :aria-label="bi('会话名称', 'Title')" maxlength="160" required />
               <div class="b2-actions">
-                <button type="submit" class="text-button" :disabled="!renameValue.trim()">保存</button>
-                <button type="button" class="text-button" @click="closeMenu(true)">取消</button>
+                <button type="submit" class="text-button" :disabled="!renameValue.trim()">{{ t("common.save") }}</button>
+                <button type="button" class="text-button" @click="closeMenu(true)">{{ t("common.cancel") }}</button>
               </div>
             </form>
             <template v-else>
               <button type="button" class="text-button" @click="startRename(item)">
-                <IconPencil :size="15" aria-hidden="true" /> 重命名
+                <IconPencil :size="15" aria-hidden="true" /> {{ t("chat.renameAction") }}
               </button>
               <button type="button" class="text-button" @click="togglePin(item)">
                 <component :is="item.pinned ? IconPinnedOff : IconPin" :size="15" aria-hidden="true" />
-                {{ item.pinned ? "取消置顶" : "置顶" }}
+                {{ item.pinned ? t("chat.unpinAction") : t("chat.pinAction") }}
               </button>
               <button type="button" class="text-button destructive-button" @click="remove(item)">
-                <IconTrash :size="15" aria-hidden="true" /> 删除会话
+                <IconTrash :size="15" aria-hidden="true" /> {{ t("chat.deleteSessionAction") }}
               </button>
             </template>
           </div>

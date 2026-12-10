@@ -5,7 +5,7 @@ from typing import Literal, TypedDict
 from langchain_core.embeddings import Embeddings
 from langgraph.graph import END, START, StateGraph
 
-from app.contracts.rag_workspace import RagContext, RagIndexConflict, RagRecommendation, RagUnavailable
+from app.contracts.rag_workspace import KnowledgeBaseScope, RagContext, RagIndexConflict, RagRecommendation, RagUnavailable
 
 from .chat import ChatModel
 from .candidates import build_draft, evaluate_candidates
@@ -96,6 +96,19 @@ def _scope(context: RagContext) -> tuple[str, str]:
     return context.knowledge_base_id, context.index_version or "legacy"
 
 
+def _effective_scopes(context: RagContext) -> tuple[KnowledgeBaseScope, ...]:
+    if context.knowledge_base_scopes:
+        return context.knowledge_base_scopes
+    return (
+        KnowledgeBaseScope(
+            knowledge_base_id=context.knowledge_base_id,
+            index_version=context.index_version or "legacy",
+            embedding_model_id=context.embedding_model_id,
+            embedding_model_revision=context.embedding_model_revision,
+        ),
+    )
+
+
 def _build_query_text(context: RagContext) -> str:
     base_text = compose_query_with_attachments(context.text, context.attachments)
     if not context.previous_turns:
@@ -119,6 +132,28 @@ def _accepts_two_args(resolver) -> bool:
     return positional >= 2 or any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params)
 
 
+def _format_template_skill_answer(recommendation: RagRecommendation, context: RagContext) -> RagRecommendation:
+    """在本地离线或确定性验证分支中为已激活技能补充标题与只读 MCP 工具观测摘要，同时不改动核心验证引用。"""
+    skill = context.skill
+    if skill is None:
+        return recommendation
+    header = (
+        f"[{skill.command} · {skill.name_en} (v{skill.version})]"
+        if context.locale == "en-US"
+        else f"【{skill.command} · {skill.name_zh}（v{skill.version}）】"
+    )
+    parts = [header, recommendation.answer.strip()]
+    valid_obs = [obs for obs in skill.tool_observations if not obs.is_error and obs.content_text.strip()]
+    if valid_obs:
+        label = "MCP Tool Context:" if context.locale == "en-US" else "MCP 关联工具参考："
+        obs_lines = [f"- {obs.tool_name}: {obs.content_text.strip()[:500]}" for obs in valid_obs]
+        parts.append(f"{label}\n" + "\n".join(obs_lines))
+    updates: dict = {"answer": "\n\n".join(part for part in parts if part)}
+    if recommendation.status == "recommended" and skill.slug in {"compare", "bom", "compliance"}:
+        updates["include_report"] = True
+    return recommendation.model_copy(update=updates)
+
+
 class RecommendationGraph:
     def __init__(
         self,
@@ -129,6 +164,7 @@ class RecommendationGraph:
         top_k: int,
         chat_resolver: Callable[..., ChatModel | None] | None = None,
         embedder_for: Callable[[RagContext], Embeddings] | None = None,
+        embedder_for_scope: Callable[[str, str, str | None], Embeddings] | None = None,
         retrieval_strategy: RetrievalStrategy = "hybrid",
         reranker: Reranker | None = None,
         reranker_resolver: Callable[[str], Reranker | None] | None = None,
@@ -139,6 +175,7 @@ class RecommendationGraph:
         self.chat_resolver = chat_resolver
         self._chat_resolver_scoped = _accepts_two_args(chat_resolver)
         self.embedder_for = embedder_for
+        self.embedder_for_scope = embedder_for_scope
         self.top_k = top_k
         self.retrieval_strategy = retrieval_strategy
         self.reranker = reranker
@@ -164,28 +201,31 @@ class RecommendationGraph:
             return self.embedder_for(context)
         return self.embedder
 
-    def retrieve_scored(
+    def _embedder_for_scope(self, context: RagContext, scope: KnowledgeBaseScope) -> Embeddings:
+        if self.embedder_for_scope is not None:
+            return self.embedder_for_scope(context.org_id, scope.knowledge_base_id, scope.index_version)
+        return self._embedder_for(context)
+
+    def _score_scope(
         self,
         context: RagContext,
+        scope: KnowledgeBaseScope,
+        keys: set[tuple[str, str]],
         *,
-        category: str | None = None,
-        strategy: RetrievalStrategy | None = None,
-        top_k: int | None = None,
+        query: str,
+        category: str | None,
+        industrial: bool,
+        effective_strategy: RetrievalStrategy,
+        effective_top_k: int,
+        server_ann: bool,
+        query_vecs: dict[tuple[str, bool], list[float]],
     ) -> list[ScoredChunk]:
-        """Hybrid (Dense + FTS5 BM25 RRF + optional Reranker) retrieval with per-doc quota & parent expansion."""
-        keys = {(document.document_id, document.version) for document in context.documents}
         if not keys:
             return []
-        knowledge_base_id, index_version = _scope(context)
-        effective_strategy = strategy or self.retrieval_strategy
-        effective_top_k = top_k or self.top_k
-        query = _build_query_text(context)
-        industrial = category in INDUSTRIAL_CATEGORIES if category else False
-
-        chunks: list[Chunk]
+        knowledge_base_id = scope.knowledge_base_id
+        index_version = scope.index_version or "legacy"
         vec_scores: dict[str, float] = {}
         bm25_scores: dict[str, float] = {}
-        server_ann = callable(getattr(self.store, "search_vector", None))
 
         if effective_strategy == "bm25":
             bm25_scores = self.store.search_bm25(
@@ -214,18 +254,19 @@ class RecommendationGraph:
                 )
             if industrial:
                 text_chunks = [c for c in text_chunks if category_for_model(c.model) == category]
-            if not text_chunks:
-                return []
-            chunks = text_chunks
-            scored_items = [
+            return [
                 ScoredChunk(chunk=chunk, score=bm25_scores[chunk.chunk_id], bm25_score=bm25_scores[chunk.chunk_id])
-                for chunk in chunks
+                for chunk in text_chunks
                 if chunk.chunk_id in bm25_scores and bm25_scores[chunk.chunk_id] > 0.0
             ]
-            if not scored_items:
-                return []
-        elif server_ann:
-            vector = self._embedder_for(context).embed_query(query)
+
+        vec_key = (scope.embedding_model_id or "", index_version == "legacy")
+        vector = query_vecs.get(vec_key)
+        if vector is None:
+            vector = self._embedder_for_scope(context, scope).embed_query(query)
+            query_vecs[vec_key] = vector
+
+        if server_ann:
             recall_limit = max(effective_top_k * 25, 250)
             ann_hits = self.store.search_vector(
                 context.org_id,
@@ -278,7 +319,7 @@ class RecommendationGraph:
                 )
                 bm25_rank = {c.chunk_id: rank for rank, c in enumerate(bm25_ranked, start=1)}
                 has_bm25 = bool(bm25_rank)
-                scored_items = []
+                scored_items: list[ScoredChunk] = []
                 for chunk in chunks:
                     v_score = vec_scores.get(chunk.chunk_id)
                     b_score = bm25_scores.get(chunk.chunk_id)
@@ -299,78 +340,125 @@ class RecommendationGraph:
                         vector_score=v_score,
                         bm25_score=b_score,
                     ))
-            else:
-                scored_items = [
-                    ScoredChunk(chunk=chunk, score=vec_scores[chunk.chunk_id], vector_score=vec_scores[chunk.chunk_id])
-                    for chunk in chunks
-                    if chunk.chunk_id in vec_scores
-                ]
-        else:
-            vector = self._embedder_for(context).embed_query(query)
-            loaded = self.store.load_chunks(
+                return scored_items
+            return [
+                ScoredChunk(chunk=chunk, score=vec_scores[chunk.chunk_id], vector_score=vec_scores[chunk.chunk_id])
+                for chunk in chunks
+                if chunk.chunk_id in vec_scores
+            ]
+
+        loaded = self.store.load_chunks(
+            context.org_id,
+            keys,
+            knowledge_base_id=knowledge_base_id,
+            index_version=index_version,
+        )
+        if industrial:
+            loaded = [
+                (chunk, embedding) for chunk, embedding in loaded
+                if category_for_model(chunk.model) == category
+            ]
+        if not loaded:
+            return []
+        chunks = [chunk for chunk, _ in loaded]
+        raw_cosines = _batch_cosine(vector, [embedding for _, embedding in loaded])
+        for chunk, cos in zip(chunks, raw_cosines, strict=True):
+            vec_scores[chunk.chunk_id] = cos
+
+        if effective_strategy == "hybrid":
+            bm25_scores = self.store.search_bm25(
                 context.org_id,
                 keys,
+                query,
                 knowledge_base_id=knowledge_base_id,
                 index_version=index_version,
+                limit=max(effective_top_k * 20, 200),
             )
-            if industrial:
-                loaded = [
-                    (chunk, embedding) for chunk, embedding in loaded
-                    if category_for_model(chunk.model) == category
-                ]
-            if not loaded:
-                return []
-            chunks = [chunk for chunk, _ in loaded]
-            raw_cosines = _batch_cosine(vector, [embedding for _, embedding in loaded])
-            for chunk, cos in zip(chunks, raw_cosines, strict=True):
-                vec_scores[chunk.chunk_id] = cos
+            vec_ranked = sorted(chunks, key=lambda c: (-vec_scores[c.chunk_id], c.chunk_id))
+            vec_rank = {c.chunk_id: rank for rank, c in enumerate(vec_ranked, start=1)}
+            bm25_ranked = sorted(
+                (c for c in chunks if c.chunk_id in bm25_scores),
+                key=lambda c: (-bm25_scores[c.chunk_id], c.chunk_id),
+            )
+            bm25_rank = {c.chunk_id: rank for rank, c in enumerate(bm25_ranked, start=1)}
+            has_bm25 = bool(bm25_rank)
+            scored_items = []
+            for chunk in chunks:
+                v_score = vec_scores[chunk.chunk_id]
+                b_score = bm25_scores.get(chunk.chunk_id)
+                if has_bm25:
+                    rrf = _RRF_VEC_WEIGHT / (_RRF_K + vec_rank[chunk.chunk_id])
+                    if chunk.chunk_id in bm25_rank:
+                        rrf += _RRF_BM25_WEIGHT / (_RRF_K + bm25_rank[chunk.chunk_id])
+                    # Normalize RRF to (0, 1] so score stays within [-1, 1] contract bounds.
+                    rrf_norm = min(1.0, rrf * (_RRF_K + 1.0))
+                    signal = 0.65 * max(0.0, v_score or 0.0) + 0.35 * (b_score or 0.0)
+                    fused = min(1.0, 0.70 * signal + 0.30 * rrf_norm)
+                else:
+                    fused = v_score
+                scored_items.append(ScoredChunk(
+                    chunk=chunk,
+                    score=fused,
+                    vector_score=v_score,
+                    bm25_score=b_score,
+                ))
+            return scored_items
+        return [
+            ScoredChunk(chunk=chunk, score=vec_scores[chunk.chunk_id], vector_score=vec_scores[chunk.chunk_id])
+            for chunk in chunks
+        ]
 
-            if effective_strategy == "hybrid":
-                bm25_scores = self.store.search_bm25(
-                    context.org_id,
-                    keys,
-                    query,
-                    knowledge_base_id=knowledge_base_id,
-                    index_version=index_version,
-                    limit=max(effective_top_k * 20, 200),
+    def retrieve_scored(
+        self,
+        context: RagContext,
+        *,
+        category: str | None = None,
+        strategy: RetrievalStrategy | None = None,
+        top_k: int | None = None,
+    ) -> list[ScoredChunk]:
+        """跨多知识库联合检索：Hybrid (Dense + BM25 RRF + Reranker) + 跨库公平配额 + 父子分块扩展。"""
+        if not context.documents:
+            return []
+        scopes = _effective_scopes(context)
+        effective_strategy = strategy or self.retrieval_strategy
+        effective_top_k = top_k or self.top_k
+        query = _build_query_text(context)
+        industrial = category in INDUSTRIAL_CATEGORIES if category else False
+        server_ann = callable(getattr(self.store, "search_vector", None))
+
+        doc_kb_map = {(doc.document_id, doc.version): doc.knowledge_base_id for doc in context.documents}
+        scope_by_kb = {sc.knowledge_base_id: sc for sc in scopes}
+        query_vecs: dict[tuple[str, bool], list[float]] = {}
+
+        scored_items: list[ScoredChunk] = []
+        for sc in scopes:
+            scope_keys = {
+                (doc.document_id, doc.version)
+                for doc in context.documents
+                if doc.knowledge_base_id == sc.knowledge_base_id
+            }
+            if not scope_keys:
+                continue
+            scored_items.extend(
+                self._score_scope(
+                    context,
+                    sc,
+                    scope_keys,
+                    query=query,
+                    category=category,
+                    industrial=industrial,
+                    effective_strategy=effective_strategy,
+                    effective_top_k=effective_top_k,
+                    server_ann=server_ann,
+                    query_vecs=query_vecs,
                 )
-                vec_ranked = sorted(chunks, key=lambda c: (-vec_scores[c.chunk_id], c.chunk_id))
-                vec_rank = {c.chunk_id: rank for rank, c in enumerate(vec_ranked, start=1)}
-                bm25_ranked = sorted(
-                    (c for c in chunks if c.chunk_id in bm25_scores),
-                    key=lambda c: (-bm25_scores[c.chunk_id], c.chunk_id),
-                )
-                bm25_rank = {c.chunk_id: rank for rank, c in enumerate(bm25_ranked, start=1)}
-                has_bm25 = bool(bm25_rank)
-                scored_items = []
-                for chunk in chunks:
-                    v_score = vec_scores[chunk.chunk_id]
-                    b_score = bm25_scores.get(chunk.chunk_id)
-                    if has_bm25:
-                        rrf = _RRF_VEC_WEIGHT / (_RRF_K + vec_rank[chunk.chunk_id])
-                        if chunk.chunk_id in bm25_rank:
-                            rrf += _RRF_BM25_WEIGHT / (_RRF_K + bm25_rank[chunk.chunk_id])
-                        # Normalize RRF to (0, 1] so score stays within [-1, 1] contract bounds.
-                        rrf_norm = min(1.0, rrf * (_RRF_K + 1.0))
-                        signal = 0.65 * max(0.0, v_score or 0.0) + 0.35 * (b_score or 0.0)
-                        fused = min(1.0, 0.70 * signal + 0.30 * rrf_norm)
-                    else:
-                        fused = v_score
-                    scored_items.append(ScoredChunk(
-                        chunk=chunk,
-                        score=fused,
-                        vector_score=v_score,
-                        bm25_score=b_score,
-                    ))
-            else:
-                scored_items = [
-                    ScoredChunk(chunk=chunk, score=vec_scores[chunk.chunk_id], vector_score=vec_scores[chunk.chunk_id])
-                    for chunk in chunks
-                ]
+            )
+        if not scored_items:
+            return []
 
         scored_items.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
 
-        # Optional cross-encoder reranking on top candidates (remote HTTP /rerank).
+        # Optional cross-encoder reranking on top candidates across all selected KBs.
         active_reranker = self._reranker_for(context.org_id)
         if active_reranker is not None and scored_items:
             rerank_window = min(len(scored_items), max(effective_top_k * 6, 32))
@@ -383,7 +471,7 @@ class RecommendationGraph:
             reranked.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
             scored_items = reranked + scored_items[rerank_window:]
 
-        # Select top-K documents by best chunk score.
+        # Select top-K documents by best chunk score with Federated Top-K Fairness across KBs.
         best_by_document: dict[tuple[str, str], ScoredChunk] = {}
         for item in scored_items:
             doc_key = (item.chunk.document_id, item.chunk.version)
@@ -393,10 +481,30 @@ class RecommendationGraph:
             best_by_document.values(),
             key=lambda item: (-item.score, item.chunk.document_id, item.chunk.version),
         )
-        selected_docs = {
-            (item.chunk.document_id, item.chunk.version)
-            for item in ranked_docs[:effective_top_k]
-        }
+
+        hitting_kbs = list(dict.fromkeys(
+            doc_kb_map[key] for key in best_by_document if key in doc_kb_map
+        ))
+        selected_docs: set[tuple[str, str]] = set()
+        if len(hitting_kbs) >= 2:
+            per_kb_floor = min(2, max(1, effective_top_k // len(hitting_kbs)))
+            kb_ranked: dict[str, list[tuple[str, str]]] = {kb: [] for kb in hitting_kbs}
+            for item in ranked_docs:
+                doc_key = (item.chunk.document_id, item.chunk.version)
+                kb_id = doc_kb_map.get(doc_key)
+                if kb_id in kb_ranked:
+                    kb_ranked[kb_id].append(doc_key)
+            for round_idx in range(per_kb_floor):
+                for kb_id in hitting_kbs:
+                    if len(selected_docs) >= effective_top_k:
+                        break
+                    if round_idx < len(kb_ranked[kb_id]):
+                        selected_docs.add(kb_ranked[kb_id][round_idx])
+        for item in ranked_docs:
+            if len(selected_docs) >= effective_top_k:
+                break
+            selected_docs.add((item.chunk.document_id, item.chunk.version))
+
         in_selected = [
             item for item in scored_items
             if (item.chunk.document_id, item.chunk.version) in selected_docs
@@ -428,16 +536,24 @@ class RecommendationGraph:
         if hit_parents and len(selected_chunks) < global_cap:
             candidate_siblings = list(in_selected)
             if server_ann and callable(getattr(self.store, "load_parent_siblings", None)):
-                fetched = self.store.load_parent_siblings(
-                    context.org_id,
-                    hit_parents,
-                    knowledge_base_id=knowledge_base_id,
-                    index_version=index_version,
-                )
+                parents_by_scope: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
+                for doc_id, ver, parent_id in hit_parents:
+                    kb_id = doc_kb_map.get((doc_id, ver), context.knowledge_base_id)
+                    sc = scope_by_kb.get(kb_id)
+                    idx_ver = (sc.index_version if sc and sc.index_version else context.index_version or "legacy")
+                    parents_by_scope.setdefault((kb_id, idx_ver), set()).add((doc_id, ver, parent_id))
                 existing_in_selected = {item.chunk.chunk_id for item in candidate_siblings}
-                for sib in fetched:
-                    if sib.chunk_id not in existing_in_selected and (sib.document_id, sib.version) in selected_docs:
-                        candidate_siblings.append(ScoredChunk(chunk=sib, score=0.0))
+                for (kb_id, idx_ver), scope_parents in parents_by_scope.items():
+                    fetched = self.store.load_parent_siblings(
+                        context.org_id,
+                        scope_parents,
+                        knowledge_base_id=kb_id,
+                        index_version=idx_ver,
+                    )
+                    for sib in fetched:
+                        if sib.chunk_id not in existing_in_selected and (sib.document_id, sib.version) in selected_docs:
+                            candidate_siblings.append(ScoredChunk(chunk=sib, score=0.0))
+                            existing_in_selected.add(sib.chunk_id)
             for item in candidate_siblings:
                 if item.chunk.chunk_id in selected_ids:
                     continue
@@ -467,28 +583,38 @@ class RecommendationGraph:
                         ),
                     )
                     return {"draft": draft.model_dump(mode="json"), "path": "dialogue"}
-                keys = {
-                    (document.document_id, document.version)
-                    for document in context.documents
-                }
-                knowledge_base_id, index_version = _scope(context)
-                chunks = self.store.load_text_chunks(
-                    context.org_id,
-                    keys,
-                    knowledge_base_id=knowledge_base_id,
-                    index_version=index_version,
-                )
+                chunks: list[Chunk] = []
+                for sc in _effective_scopes(context):
+                    scope_keys = {
+                        (document.document_id, document.version)
+                        for document in context.documents
+                        if document.knowledge_base_id == sc.knowledge_base_id
+                    }
+                    if not scope_keys:
+                        continue
+                    chunks.extend(
+                        self.store.load_text_chunks(
+                            context.org_id,
+                            scope_keys,
+                            knowledge_base_id=sc.knowledge_base_id,
+                            index_version=sc.index_version or "legacy",
+                        )
+                    )
                 recommendation = lookup_spec(context, chunks, model, effective_text)
                 return {"recommendation": recommendation.model_dump(mode="json"), "path": "spec"}
 
-            if intent == "scenario_probe":
+            if intent == "scenario_probe" or context.skill is not None:
                 if not context.documents:
                     draft = StructuredDraft(
                         status="insufficient_evidence",
-                        answer="当前知识库中还没有已发布的产品资料，暂时无法为您推荐具体产品。",
+                        answer=(
+                            "No published product documents are available in this knowledge base yet."
+                            if context.locale == "en-US"
+                            else "当前知识库中还没有已发布的产品资料，暂时无法为您推荐具体产品。"
+                        ),
                     )
                     return {"draft": draft.model_dump(mode="json"), "path": "dialogue"}
-                hits = self.retrieve_scored(context, strategy="hybrid", top_k=5)
+                hits = self.retrieve_scored(context, strategy="hybrid", top_k=max(self.top_k, 5))
                 fallback_in_catalog = any(
                     (item.bm25_score or 0.0) >= 0.35 or (item.vector_score or 0.0) >= 0.56
                     for item in hits
@@ -499,6 +625,8 @@ class RecommendationGraph:
                     )
                     if recommendation is not None:
                         return {"recommendation": recommendation.model_dump(mode="json"), "path": "spec"}
+                if context.skill is not None:
+                    return {"requirements": requirements.model_dump(mode="json"), "path": "selection"}
                 status, answer = render_scenario_probe(
                     "", effective_text, fallback_in_catalog=fallback_in_catalog,
                 )
@@ -519,6 +647,11 @@ class RecommendationGraph:
                         context.previous_turns,
                         attachments=context.attachments,
                     )
+                    if context.locale == "en-US":
+                        prompt += (
+                            "\nLanguage constraint: Respond in natural, professional English. "
+                            "Do not alter exact model identifiers, file names, or quoted figures."
+                        )
                     model_text = chat.compose(system=DIALOGUE_SYSTEM_PROMPT, user=prompt)
                 answer = safe_dialogue_answer(intent, model_text, effective_text, requirements)
                 draft = StructuredDraft(status="needs_input", answer=answer)
@@ -531,7 +664,11 @@ class RecommendationGraph:
             if not context.documents:
                 draft = StructuredDraft(
                     status="insufficient_evidence",
-                    answer="当前没有可检索的已发布资料，无法给出推荐。",
+                    answer=(
+                        "No published product documents are currently accessible to generate a recommendation."
+                        if context.locale == "en-US"
+                        else "当前没有可检索的已发布资料，无法给出推荐。"
+                    ),
                 )
                 return {"draft": draft.model_dump(mode="json")}
             effective_text = compose_query_with_attachments(context.text, context.attachments)
@@ -554,7 +691,11 @@ class RecommendationGraph:
             if not scored:
                 draft = StructuredDraft(
                     status="insufficient_evidence",
-                    answer="当前授权范围内没有可检索的资料，无法给出推荐。",
+                    answer=(
+                        "No published documents within your authorized scope match this request."
+                        if context.locale == "en-US"
+                        else "当前授权范围内没有可检索的资料，无法给出推荐。"
+                    ),
                 )
                 return {"draft": draft.model_dump(mode="json")}
             return {"chunks": [item.model_dump(mode="json") for item in scored]}
@@ -584,7 +725,11 @@ class RecommendationGraph:
                             ).model_dump(mode="json"),
                         }
             chunks = [item.chunk for item in scored]
-            evaluations, scopes = evaluate_candidates(chunks, requirements)
+            doc_kb_map = {
+                (document.document_id, document.version): document.knowledge_base_id
+                for document in context.documents
+            }
+            evaluations, scopes = evaluate_candidates(chunks, requirements, doc_kb_map=doc_kb_map)
             draft = build_draft(evaluations, requirements, chunks, scopes)
             return {"draft": draft.model_dump(mode="json")}
 
@@ -599,6 +744,11 @@ class RecommendationGraph:
                 return {"draft": draft.model_dump(mode="json")}
             evidence = [claim.model_dump(mode="json") for claim in draft.claims]
             effective_text = compose_query_with_attachments(context.text, context.attachments)
+            if context.locale == "en-US":
+                effective_text = (
+                    f"{effective_text}\n[Output language preference: English. Keep exact chunk_id, "
+                    "document_id, version, model identifiers, and verbatim excerpts unchanged.]"
+                )
             payload = compose(system=SYSTEM_PROMPT, user=effective_text, evidence=evidence)
             return {
                 "draft": draft.model_dump(mode="json"),
@@ -613,6 +763,8 @@ class RecommendationGraph:
                 ModelClaim.model_validate(item) for item in state.get("model_claims", [])
             )
             recommendation = build_recommendation(draft, context, chunks, model_claims=model_claims)
+            if context.skill is not None:
+                recommendation = _format_template_skill_answer(recommendation, context)
             return {"recommendation": recommendation.model_dump(mode="json")}
 
         def route_path(state: RagState) -> str:

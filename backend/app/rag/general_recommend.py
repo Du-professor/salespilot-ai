@@ -79,25 +79,58 @@ def _prompt_for_general_recommend(context: RagContext, hits: list[ScoredChunk]) 
             lines.append(f"  助手曾答：{turn.answer[:240]}")
 
     doc_filenames = {(doc.document_id, doc.version): doc.filename for doc in context.documents}
+    doc_kbs = {(doc.document_id, doc.version): doc.knowledge_base_id for doc in context.documents}
+    is_multi_kb = len(set(doc_kbs.values())) > 1 or len(context.knowledge_base_scopes) > 1
     lines.append("检索到的授权片段列表（请从中逐字复制 excerpt）：")
     for idx, item in enumerate(hits[:12], start=1):
         chunk = item.chunk
-        filename = doc_filenames.get((chunk.document_id, chunk.version), chunk.document_id)
+        key = (chunk.document_id, chunk.version)
+        filename = doc_filenames.get(key, chunk.document_id)
         locator = f"第 {chunk.page} 页" if chunk.page is not None else (chunk.section or "正文")
         snippet = chunk.text.strip()[:900]
+        kb_prefix = f"[{doc_kbs.get(key, context.knowledge_base_id)}] " if is_multi_kb else ""
         lines.append(
-            f"[{idx}] chunk_id={chunk.chunk_id} | 来源={filename} ({chunk.version}) | 位置={locator}\n"
+            f"[{idx}] chunk_id={chunk.chunk_id} | 来源={kb_prefix}{filename} ({chunk.version}) | 位置={locator}\n"
             f"正文：{snippet}"
+        )
+    if context.skill is not None:
+        skill = context.skill
+        skill_name = skill.name_en if context.locale == "en-US" else skill.name_zh
+        skill_prompt = skill.prompt_template_en if context.locale == "en-US" else skill.prompt_template_zh
+        lines.append(
+            f"技能专项输出结构要求（{skill.command} · {skill_name} · output_format={skill.output_format}）："
+            "请按下列专项指令组织 JSON 中的 answer 字段，但 recommended_models 与 citations 中的 excerpt "
+            "仍必须严格来自上方授权资料片段，绝不允许编造资料未载明的型号或规格参数：\n"
+            f"{skill_prompt}"
+        )
+        valid_obs = [obs for obs in skill.tool_observations if not obs.is_error and obs.content_text.strip()]
+        if valid_obs:
+            lines.append("关联只读 MCP 工具实时参考数据（可用于补充交付/库存/辅助解释，不得用于伪造手册引用）：")
+            for obs in valid_obs:
+                prefix = f"[{obs.server_name}/{obs.tool_name}]" if obs.server_name else f"[{obs.tool_name}]"
+                lines.append(f"- {prefix} {obs.content_text[:1500]}")
+    if context.locale == "en-US":
+        lines.append(
+            "Language requirement: Write the JSON 'answer' field in clear, professional English, "
+            "while keeping 'recommended_models' and verbatim 'excerpt' copied character-for-character "
+            "from the original source chunk."
         )
     return "\n".join(lines)
 
 
-def _answer_mentions_unverified_sku(answer: str, verified_chunks: list[Chunk], doc_filenames: dict[tuple[str, str], str], user_text: str) -> bool:
+def _answer_mentions_unverified_sku(
+    answer: str,
+    verified_chunks: list[Chunk],
+    doc_filenames: dict[tuple[str, str], str],
+    user_text: str,
+    tool_texts: tuple[str, ...] = (),
+) -> bool:
     corpus = _compact(
         " ".join(
             [user_text]
             + [chunk.text for chunk in verified_chunks]
             + [doc_filenames.get((chunk.document_id, chunk.version), "") for chunk in verified_chunks]
+            + list(tool_texts)
         )
     )
     for token in MODEL_PATTERN.findall(answer):
@@ -116,7 +149,11 @@ def recommend_from_chunks(
     if not context.documents:
         return RagRecommendation(
             status="insufficient_evidence",
-            answer="当前知识库中还没有已发布的产品资料，暂时无法为您推荐具体产品。",
+            answer=(
+                "No published product documents are available in this knowledge base yet."
+                if context.locale == "en-US"
+                else "当前知识库中还没有已发布的产品资料，暂时无法为您推荐具体产品。"
+            ),
         )
 
     prompt = _prompt_for_general_recommend(context, hits)
@@ -207,16 +244,25 @@ def recommend_from_chunks(
             answer="推荐型号未能在已核验资料原文中得到证实，当前资料不足以给出推荐。",
         )
 
+    tool_texts = (
+        tuple(obs.content_text for obs in context.skill.tool_observations if not obs.is_error and obs.content_text.strip())
+        if context.skill is not None
+        else ()
+    )
     if (
         not answer
         or re.search(r"https?://|www\.", answer, re.I)
-        or _answer_mentions_unverified_sku(answer, verified_chunks, doc_filenames, context.text)
+        or _answer_mentions_unverified_sku(answer, verified_chunks, doc_filenames, context.text, tool_texts=tool_texts)
     ):
         answer = f"根据当前知识库已发布资料，为您推荐：{'、'.join(verified_models)}。详细规格见下方引用依据。"
 
     cited_doc_keys = list(dict.fromkeys((c.document_id, c.version) for c in verified_citations))[:12]
     manuals = tuple(DocumentVersionKey(document_id=doc_id, version=ver) for doc_id, ver in cited_doc_keys)
-    include_report = "报告" in context.text
+    include_report = (
+        "报告" in context.text
+        or "report" in context.text.lower()
+        or (context.skill is not None and context.skill.slug in {"compare", "bom", "compliance"})
+    )
     return RagRecommendation(
         status="recommended",
         answer=answer,

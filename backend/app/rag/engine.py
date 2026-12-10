@@ -19,6 +19,7 @@ from app.contracts.rag_workspace import (
     IndexGcResult,
     IndexScopeDifference,
     IndexSwitchPlan,
+    KnowledgeBaseScope,
     LibraryDocument,
     RagContext,
     RagDocumentError,
@@ -45,16 +46,26 @@ from .model_registry import RagModelRegistry
 from .models import ScoredChunk, StructuredDraft
 from .parsing import parse_document
 from .pg_store import PgVectorRagStore
+from .qdrant_store import QdrantRagStore
 from .rerank import Reranker, build_reranker
 from .store import LEGACY_INDEX_VERSION, LEGACY_KNOWLEDGE_BASE, RagChunkStore
 
 
-def build_rag_store(settings: RagSettings) -> RagChunkStore | PgVectorRagStore:
+def build_rag_store(settings: RagSettings) -> RagChunkStore | PgVectorRagStore | QdrantRagStore:
     if settings.store_backend == "postgres":
         dsn = settings.postgres_dsn.get_secret_value() if settings.postgres_dsn is not None else None
         if not dsn:
             raise RagUnavailable("启用 PostgreSQL 索引存储时必须配置 SALESPILOT_POSTGRES_DSN。")
         return PgVectorRagStore(dsn=dsn)
+    if settings.store_backend == "qdrant":
+        api_key = settings.qdrant_api_key.get_secret_value() if settings.qdrant_api_key is not None else None
+        return QdrantRagStore(
+            settings.index_path,
+            qdrant_url=settings.qdrant_url,
+            qdrant_api_key=api_key,
+            qdrant_path=settings.qdrant_path,
+            collection_prefix=settings.qdrant_collection_prefix,
+        )
     return RagChunkStore(settings.index_path)
 
 _LEGACY = LEGACY_INDEX_VERSION
@@ -120,6 +131,7 @@ class SqliteRagEngine:
             top_k=settings.top_k,
             chat_resolver=chat_resolver,
             embedder_for=self._embedder_for_context,
+            embedder_for_scope=self._embedder_for_scope,
             retrieval_strategy=settings.retrieval_strategy,
             reranker=self.reranker,
             reranker_resolver=reranker_resolver,
@@ -195,53 +207,103 @@ class SqliteRagEngine:
             updated_at=_safe_datetime(row["updated_at"]),
         )
 
-    def _resolve_scope(self, context: RagContext) -> RagContext:
-        knowledge_base_id = context.knowledge_base_id
-        index_version = context.index_version
-        if index_version is None:
-            active = self.store.active_index_version(context.org_id, knowledge_base_id)
+    def _resolve_single_scope(
+        self,
+        org_id: str,
+        knowledge_base_id: str,
+        index_version: str | None,
+        embedding_model_id: str | None,
+    ) -> KnowledgeBaseScope:
+        resolved_version = index_version
+        if resolved_version is None:
+            active = self.store.active_index_version(org_id, knowledge_base_id)
             if active is not None:
-                index_version = active["index_version"]
+                resolved_version = active["index_version"]
             elif knowledge_base_id == _DEFAULT_BASE:
-                index_version = _LEGACY
+                resolved_version = _LEGACY
             else:
                 raise RagIndexNotFound(
                     "知识库还没有可用的索引版本，请先完成索引接入。",
                     code="index_not_ready",
                     retryable=True,
                 )
-        descriptor = self._descriptor(context.org_id, knowledge_base_id, index_version)
+        descriptor = self._descriptor(org_id, knowledge_base_id, resolved_version)
         if descriptor.state not in {"legacy", "ready", "active", "superseded", "retired"}:
             raise RagIndexNotFound(
                 "索引版本尚未就绪，请稍后重试。",
                 code="index_not_ready",
                 retryable=True,
             )
-        if context.embedding_model_id is not None and context.embedding_model_id != descriptor.embedding_model_id:
+        if embedding_model_id is not None and embedding_model_id != descriptor.embedding_model_id:
             raise RagIndexConflict(
                 "查询模型与索引版本的模型配置不一致。",
                 code="embedding_config_mismatch",
                 retryable=False,
             )
-        documents = tuple(
-            document for document in context.documents
-            if document.knowledge_base_id == knowledge_base_id
-            and (document.index_version is None or document.index_version == index_version)
+        return KnowledgeBaseScope(
+            knowledge_base_id=knowledge_base_id,
+            index_version=descriptor.index_version,
+            embedding_model_id=descriptor.embedding_model_id,
+            embedding_model_revision=descriptor.embedding_model_revision,
         )
+
+    def _resolve_scope(self, context: RagContext) -> RagContext:
+        raw_scopes = (
+            context.knowledge_base_scopes
+            if context.knowledge_base_scopes
+            else (
+                KnowledgeBaseScope(
+                    knowledge_base_id=context.knowledge_base_id,
+                    index_version=context.index_version,
+                    embedding_model_id=context.embedding_model_id,
+                    embedding_model_revision=context.embedding_model_revision,
+                ),
+            )
+        )
+        resolved_scopes: list[KnowledgeBaseScope] = []
+        seen_kbs: set[str] = set()
+        for scope in raw_scopes:
+            if scope.knowledge_base_id in seen_kbs:
+                continue
+            seen_kbs.add(scope.knowledge_base_id)
+            resolved_scopes.append(
+                self._resolve_single_scope(
+                    context.org_id,
+                    scope.knowledge_base_id,
+                    scope.index_version,
+                    scope.embedding_model_id,
+                )
+            )
+        scope_by_kb = {scope.knowledge_base_id: scope for scope in resolved_scopes}
+        documents = tuple(
+            document
+            for document in context.documents
+            if document.knowledge_base_id in scope_by_kb
+            and (
+                document.index_version is None
+                or document.index_version == scope_by_kb[document.knowledge_base_id].index_version
+            )
+        )
+        primary = resolved_scopes[0]
         return context.model_copy(update={
             "documents": documents,
-            "index_version": descriptor.index_version,
-            "embedding_model_id": descriptor.embedding_model_id,
-            "embedding_model_revision": descriptor.embedding_model_revision,
+            "knowledge_base_id": primary.knowledge_base_id,
+            "index_version": primary.index_version,
+            "embedding_model_id": primary.embedding_model_id,
+            "embedding_model_revision": primary.embedding_model_revision,
+            "knowledge_base_scopes": tuple(resolved_scopes),
         })
 
-    def _embedder_for_context(self, context: RagContext) -> Embeddings:
-        if context.index_version in (None, _LEGACY):
+    def _embedder_for_scope(self, org_id: str, knowledge_base_id: str, index_version: str | None) -> Embeddings:
+        if index_version in (None, _LEGACY):
             return self.embedder
-        row = self.store.get_index_version(context.org_id, context.knowledge_base_id, context.index_version)
+        row = self.store.get_index_version(org_id, knowledge_base_id, index_version)
         if row is None:
             return self.embedder
         return self.models.embedder(row["embedding_model_id"])
+
+    def _embedder_for_context(self, context: RagContext) -> Embeddings:
+        return self._embedder_for_scope(context.org_id, context.knowledge_base_id, context.index_version)
 
     def _embedder_for_target(self, target: _Target) -> Embeddings:
         if target.legacy:
@@ -388,19 +450,27 @@ class SqliteRagEngine:
         self, resolved: RagContext, chunks: list[ScoredChunk],
     ) -> tuple[tuple[DiagnosticHit, ...], set[tuple[str, str]]]:
         used = {(item.chunk.document_id, item.chunk.version) for item in chunks}
+        doc_kb_map = {(doc.document_id, doc.version): doc.knowledge_base_id for doc in resolved.documents}
+        scope_map = {sc.knowledge_base_id: sc for sc in resolved.knowledge_base_scopes}
         seen: set[str] = set()
         hits: list[DiagnosticHit] = []
         for item in chunks:
             if item.chunk.chunk_id in seen:
                 continue
             seen.add(item.chunk.chunk_id)
+            kb_id = doc_kb_map.get((item.chunk.document_id, item.chunk.version), resolved.knowledge_base_id)
+            sc = scope_map.get(kb_id)
             hits.append(DiagnosticHit(
                 chunk_id=item.chunk.chunk_id,
                 document_id=item.chunk.document_id,
                 version=item.chunk.version,
-                knowledge_base_id=resolved.knowledge_base_id,
-                index_version=resolved.index_version or _LEGACY,
-                embedding_model_id=resolved.embedding_model_id or WORKSPACE_MODEL_ID,
+                knowledge_base_id=kb_id,
+                index_version=(sc.index_version if sc and sc.index_version else resolved.index_version or _LEGACY),
+                embedding_model_id=(
+                    sc.embedding_model_id
+                    if sc and sc.embedding_model_id
+                    else resolved.embedding_model_id or WORKSPACE_MODEL_ID
+                ),
                 page=item.chunk.page,
                 section=item.chunk.section,
                 text=item.chunk.text,
@@ -430,6 +500,7 @@ class SqliteRagEngine:
             chat=None,
             top_k=effective_top_k,
             embedder_for=self._embedder_for_context,
+            embedder_for_scope=self._embedder_for_scope,
             retrieval_strategy=effective_strategy,
             reranker=self.reranker,
             reranker_resolver=self.reranker_resolver,
@@ -1051,6 +1122,11 @@ class SqliteRagEngine:
 
     def recover_rebuilds(self) -> None:
         self.store.interrupt_running_rebuilds()
+
+    def close(self) -> None:
+        close_fn = getattr(self.store, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def build_rag_engine(

@@ -1,3 +1,5 @@
+import hashlib
+
 from .facts import build_scopes, fact_statement, facts_for
 from .industrial import FIELDS as INDUSTRIAL_FIELDS, NUMERIC_FIELDS as INDUSTRIAL_NUMERIC_FIELDS
 from .models import (
@@ -223,10 +225,66 @@ def _evaluate(scope: CandidateScope, requirements: RequirementSet, scopes: list[
     )
 
 
+def _merge_cross_kb_scopes(
+    scopes: list[CandidateScope],
+    doc_kb_map: dict[tuple[str, str], str],
+) -> list[CandidateScope]:
+    """当多个知识库（如产品手册库与认证资料库）共同提供同一型号且各库无多版本歧义时，安全聚合跨库事实。"""
+    if len(set(doc_kb_map.values())) < 2:
+        return scopes
+    by_model: dict[str, list[CandidateScope]] = {}
+    for scope in scopes:
+        by_model.setdefault(scope.model.casefold(), []).append(scope)
+
+    merged_models: dict[str, CandidateScope] = {}
+    for model_key, model_scopes in by_model.items():
+        kb_groups: dict[str, list[CandidateScope]] = {}
+        for sc in model_scopes:
+            kb_id = doc_kb_map.get((sc.document_id, sc.version), "default")
+            kb_groups.setdefault(kb_id, []).append(sc)
+        if len(kb_groups) >= 2 and all(len(items) == 1 for items in kb_groups.values()):
+            combined_facts = tuple(
+                sorted(
+                    (fact for sc in model_scopes for fact in sc.facts),
+                    key=lambda item: (item.attribute, item.page or 0, item.section or "", item.chunk_id, str(item.value)),
+                )
+            )
+            assemblies = " · ".join(dict.fromkeys(sc.assembly for sc in model_scopes if sc.assembly))
+            primary = model_scopes[0]
+            identity = "\0".join((primary.model, assemblies or "跨库联合", primary.document_id, primary.version))
+            merged_models[model_key] = CandidateScope(
+                scope_id="scope_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
+                model=primary.model,
+                assembly=assemblies or "跨库联合",
+                document_id=primary.document_id,
+                version=primary.version,
+                facts=combined_facts,
+            )
+
+    if not merged_models:
+        return scopes
+    result: list[CandidateScope] = []
+    emitted: set[str] = set()
+    for scope in scopes:
+        key = scope.model.casefold()
+        if key in merged_models:
+            if key not in emitted:
+                result.append(merged_models[key])
+                emitted.add(key)
+        else:
+            result.append(scope)
+    return result
+
+
 def evaluate_candidates(
-    chunks: list[Chunk], requirements: RequirementSet,
+    chunks: list[Chunk],
+    requirements: RequirementSet,
+    *,
+    doc_kb_map: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[CandidateEvaluation], list[CandidateScope]]:
     scopes = build_scopes(chunks)
+    if doc_kb_map:
+        scopes = _merge_cross_kb_scopes(scopes, doc_kb_map)
     return [_evaluate(scope, requirements, scopes) for scope in scopes], scopes
 
 
@@ -346,7 +404,7 @@ def build_draft(
             if chunk.chunk_id in {claim.chunk_id for claim in ordered}
         }
         for chunk in chunks:
-            if chunk.model in models and (chunk.document_id, chunk.version) in cited:
+            if (chunk.model in models or chunk.model is None) and (chunk.document_id, chunk.version) in cited:
                 key = (chunk.document_id, chunk.version)
                 if key not in manuals:
                     manuals.append(key)

@@ -7,11 +7,12 @@ import {
 } from "../api/ragWorkspace";
 import { ApiError } from "../api/salespilot";
 import { generateUuid } from "../api/uuid";
+import { bi } from "../i18n";
 
 const props = defineProps<{ knowledgeBase: KnowledgeBase; availability: IndexAvailability; accountScope?: string }>();
 const emit = defineEmits<{ updated: [index: IndexAvailability]; expired: [] }>();
-const id = props.knowledgeBase.knowledge_base_id;
-const isDefaultBase = id === "default";
+const baseId = computed(() => props.knowledgeBase.knowledge_base_id);
+const isDefaultBase = computed(() => baseId.value === "default");
 const versions = ref<IndexVersion[]>([]);
 const models = ref<EmbeddingModelOption[]>([]);
 const selectedModel = ref("");
@@ -24,23 +25,32 @@ const aclGrants = ref<KnowledgeBaseGrant[]>([]);
 const newGrantType = ref<"user" | "role" | "group">("user");
 const newGrantId = ref("");
 const telemetry = ref<RetrievalTelemetrySummary | null>(null);
-const taskKey = "salespilot:rebuild:" + (props.accountScope ?? "") + ":" + id;
+const taskKey = computed(() => "salespilot:rebuild:" + (props.accountScope ?? "") + ":" + baseId.value);
 const running = computed(() => task.value?.state === "running" || task.value?.state === "pending");
 const canResume = computed(() => ["failed", "partial_failed", "interrupted"].includes(task.value?.state ?? ""));
 const hasCollectableVersions = computed(() =>
   versions.value.some(v => v.state === "retired" || v.state === "failed")
   || versions.value.filter(v => v.state === "superseded").length > 1,
 );
-const labels = {
-  legacy: "历史索引", ready: "待启用", active: "使用中", superseded: "可回滚",
-  building: "构建中", retired: "已退役", failed: "失败",
-  pending: "排队中", running: "重建中", succeeded: "重建完成", partial_failed: "部分失败", interrupted: "已中断",
-};
-const subjectTypeLabels: Record<KnowledgeBaseGrant["subject_type"], string> = {
-  user: "账号",
-  role: "角色",
-  group: "用户组",
-};
+const labels = computed<Record<string, string>>(() => ({
+  legacy: bi("历史索引", "Legacy"),
+  ready: bi("待启用", "Ready"),
+  active: bi("使用中", "Active"),
+  superseded: bi("可回滚", "Superseded"),
+  building: bi("构建中", "Building"),
+  retired: bi("已退役", "Retired"),
+  failed: bi("失败", "Failed"),
+  pending: bi("排队中", "Pending"),
+  running: bi("重建中", "Rebuilding"),
+  succeeded: bi("重建完成", "Succeeded"),
+  partial_failed: bi("部分失败", "Partial Failed"),
+  interrupted: bi("已中断", "Interrupted"),
+}));
+const subjectTypeLabels = computed<Record<KnowledgeBaseGrant["subject_type"], string>>(() => ({
+  user: bi("账号", "User"),
+  role: bi("角色", "Role"),
+  group: bi("用户组", "Group"),
+}));
 let alive = true;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -61,9 +71,10 @@ async function run(action: () => Promise<void>) {
 }
 
 async function refreshGovernance() {
+  const currentId = baseId.value;
   const [aclRes, telemetryRes] = await Promise.allSettled([
-    ragWorkspace.getKnowledgeBaseAcl(id),
-    ragWorkspace.telemetry(id, 7),
+    ragWorkspace.getKnowledgeBaseAcl(currentId),
+    ragWorkspace.telemetry(currentId, 7),
   ]);
   if (!alive) return;
   if (aclRes.status === "fulfilled") {
@@ -76,8 +87,9 @@ async function refreshGovernance() {
 }
 
 async function refresh() {
+  const currentId = baseId.value;
   const [availability, availableVersions] = await Promise.all([
-    ragWorkspace.indexAvailability(id), ragWorkspace.indexVersions(id),
+    ragWorkspace.indexAvailability(currentId), ragWorkspace.indexVersions(currentId),
   ]);
   if (!alive) return;
   versions.value = availableVersions;
@@ -87,8 +99,8 @@ async function refresh() {
 
 function remember(taskId: string | null) {
   try {
-    if (taskId) sessionStorage.setItem(taskKey, taskId);
-    else sessionStorage.removeItem(taskKey);
+    if (taskId) sessionStorage.setItem(taskKey.value, taskId);
+    else sessionStorage.removeItem(taskKey.value);
   } catch { /* The task is still available until this view closes. */ }
 }
 
@@ -115,7 +127,7 @@ async function initialize() {
   selectedModel.value = models.value.find(model => model.model_id === props.availability.embedding_model_id)?.model_id
     ?? models.value[0]?.model_id ?? "";
   try {
-    const recent = await ragWorkspace.rebuildTasks(id, 5);
+    const recent = await ragWorkspace.rebuildTasks(baseId.value, 5);
     const active = recent.find(item => ["pending", "running", "partial_failed", "failed", "interrupted"].includes(item.state))
       ?? recent[0];
     if (active) {
@@ -126,7 +138,7 @@ async function initialize() {
     if (failure instanceof ApiError && failure.status === 401) throw failure;
   }
   let taskId: string | null = null;
-  try { taskId = sessionStorage.getItem(taskKey); } catch { /* Storage is optional. */ }
+  try { taskId = sessionStorage.getItem(taskKey.value); } catch { /* Storage is optional. */ }
   if (!taskId) return;
   try {
     await track(await ragWorkspace.rebuildStatus(taskId));
@@ -141,7 +153,7 @@ function rebuild() {
   notice.value = "";
   const taskId = generateUuid();
   remember(taskId);
-  void run(async () => track(await ragWorkspace.startRebuild(id, selectedModel.value, taskId)));
+  void run(async () => track(await ragWorkspace.startRebuild(baseId.value, selectedModel.value, taskId)));
 }
 
 function resume() {
@@ -154,9 +166,12 @@ function resume() {
 function activate(version: IndexVersion) {
   notice.value = "";
   void run(async () => {
-    await ragWorkspace.activateIndex(id, version.index_version,
+    await ragWorkspace.activateIndex(baseId.value, version.index_version,
       version.state === "superseded" || version.index_version === "legacy");
-    notice.value = `已切换至索引版本 ${version.index_version}。`;
+    notice.value = bi(
+      `已切换至索引版本 ${version.index_version}。`,
+      `Switched active index to ${version.index_version}.`,
+    );
     await refresh();
   });
 }
@@ -164,8 +179,11 @@ function activate(version: IndexVersion) {
 function retire(version: IndexVersion) {
   notice.value = "";
   void run(async () => {
-    await ragWorkspace.retireIndex(id, version.index_version);
-    notice.value = `索引版本 ${version.index_version} 已标记退役，可执行物理回收释放空间。`;
+    await ragWorkspace.retireIndex(baseId.value, version.index_version);
+    notice.value = bi(
+      `索引版本 ${version.index_version} 已标记退役，可执行物理回收释放空间。`,
+      `Index ${version.index_version} retired and ready for garbage collection.`,
+    );
     await refresh();
   });
 }
@@ -173,10 +191,16 @@ function retire(version: IndexVersion) {
 function garbageCollect() {
   notice.value = "";
   void run(async () => {
-    const res = await ragWorkspace.purgeRetiredIndexes(id, 1);
+    const res = await ragWorkspace.purgeRetiredIndexes(baseId.value, 1);
     notice.value = res.purged_versions.length
-      ? `已物理回收 ${res.purged_versions.length} 个退役/旧索引版本（释放 ${res.purged_chunks} 个向量分块）。`
-      : "当前没有可物理回收的退役索引（默认保留最近 1 个可回滚版本）。";
+      ? bi(
+          `已物理回收 ${res.purged_versions.length} 个退役/旧索引版本（释放 ${res.purged_chunks} 个向量分块）。`,
+          `Purged ${res.purged_versions.length} retired index version(s), freeing ${res.purged_chunks} chunks.`,
+        )
+      : bi(
+          "当前没有可物理回收的退役索引（默认保留最近 1 个可回滚版本）。",
+          "No retired index versions eligible for purge (latest rollback version is retained).",
+        );
     await refresh();
   });
 }
@@ -195,18 +219,18 @@ function removeGrant(index: number) {
 }
 
 function saveAcl() {
-  if (isDefaultBase || busy.value) return;
+  if (isDefaultBase.value || busy.value) return;
   notice.value = "";
   void run(async () => {
-    const saved = await ragWorkspace.updateKnowledgeBaseAcl(id, {
+    const saved = await ragWorkspace.updateKnowledgeBaseAcl(baseId.value, {
       access_policy: aclPolicy.value,
       grants: aclGrants.value,
     });
     aclPolicy.value = saved.access_policy;
     aclGrants.value = [...saved.grants];
     notice.value = saved.access_policy === "restricted"
-      ? `访问权限已保存：受限访问（共 ${saved.grants.length} 条授权规则）。`
-      : "访问权限已保存：全组织已发布资料可见。";
+      ? bi(`访问权限已保存：受限访问（共 ${saved.grants.length} 条授权规则）。`, `Access policy saved: Restricted (${saved.grants.length} grant(s)).`)
+      : bi("访问权限已保存：全组织已发布资料可见。", "Access policy saved: Organization public.");
   });
 }
 
@@ -215,139 +239,139 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer); });
 </script>
 
 <template>
-  <section class="b2-panel library-index-management" aria-label="索引管理">
+  <section class="b2-panel library-index-management" :aria-label="bi('索引管理', 'Index Management')">
     <div class="section-heading">
-      <h2>活动索引</h2>
+      <h2>{{ bi("活动索引", "Active Index") }}</h2>
       <p v-if="availability.active_index_version" class="muted">
-        {{ label(availability.embedding_model_id) }} · {{ availability.dimensions ?? "—" }} 维
+        {{ label(availability.embedding_model_id) }} · {{ availability.dimensions ?? "—" }} {{ bi("维", "dim") }}
       </p>
     </div>
     <p v-if="availability.reason" class="muted">{{ availability.reason }}</p>
     <form class="b2-actions library-index-form" @submit.prevent="rebuild">
       <label class="form-field">
-        <span>重建使用的模型</span>
+        <span>{{ bi("重建使用的模型", "Rebuild Embedding Model") }}</span>
         <select v-model="selectedModel" name="rebuild-model" :disabled="running || busy">
-          <option v-if="!models.length" value="">暂无可用模型</option>
+          <option v-if="!models.length" value="">{{ bi("暂无可用模型", "No available models") }}</option>
           <option v-for="model in models" :key="model.model_id" :value="model.model_id">{{ model.name }}</option>
         </select>
       </label>
-      <button class="primary-button" type="submit" :disabled="running || busy || !selectedModel">启动重建</button>
+      <button class="primary-button" type="submit" :disabled="running || busy || !selectedModel">{{ bi("启动重建", "Start Rebuild") }}</button>
     </form>
     <p v-if="error" class="b1-error" role="alert">{{ error }}</p>
     <p v-if="notice" class="library-index-notice" role="status">{{ notice }}</p>
     <button v-if="error && task && running" class="text-button" type="button" :disabled="busy"
-      @click="readProgress">刷新进度</button>
+      @click="readProgress">{{ bi("刷新进度", "Refresh Progress") }}</button>
     <div v-if="task" class="library-index-task">
-      <p role="status"><strong>{{ labels[task.state] }}</strong> · {{ task.completed }}/{{ task.total }} 份
-        <template v-if="task.failed">（{{ task.failed }} 份失败）</template>
+      <p role="status"><strong>{{ labels[task.state] }}</strong> · {{ task.completed }}/{{ task.total }} {{ bi("份", "doc(s)") }}
+        <template v-if="task.failed">（{{ bi(`${task.failed} 份失败`, `${task.failed} failed`) }}）</template>
       </p>
-      <progress v-if="task.total" :max="task.total" :value="task.completed" aria-label="已完成的资料数" />
+      <progress v-if="task.total" :max="task.total" :value="task.completed" :aria-label="bi('已完成的资料数', 'Completed documents')" />
       <p v-if="task.error_message" class="b1-error">{{ task.error_message }}</p>
       <ul v-if="task.failed">
         <li v-for="item in task.items.filter(item => item.last_error)" :key="item.document_id + '/' + item.version">
           {{ item.document_id }} / {{ item.version }} · {{ item.last_error }}
         </li>
       </ul>
-      <button v-if="canResume" class="text-button" type="button" :disabled="busy" @click="resume">恢复重建</button>
+      <button v-if="canResume" class="text-button" type="button" :disabled="busy" @click="resume">{{ bi("恢复重建", "Resume Rebuild") }}</button>
     </div>
 
     <div class="section-heading library-governance-heading">
-      <h2>索引版本</h2>
+      <h2>{{ bi("索引版本", "Index Versions") }}</h2>
       <button class="text-button" type="button" :disabled="busy || running || !versions.length"
         @click="garbageCollect">
-        {{ hasCollectableVersions ? "清理退役索引（GC）" : "检查退役索引回收" }}
+        {{ hasCollectableVersions ? bi("清理退役索引（GC）", "Purge Retired Indexes (GC)") : bi("检查退役索引回收", "Check Index GC") }}
       </button>
     </div>
-    <p v-if="!versions.length && !busy" class="muted">上传并发布资料后可查看索引版本。</p>
+    <p v-if="!versions.length && !busy" class="muted">{{ bi("上传并发布资料后可查看索引版本。", "Upload and publish documents to view index versions.") }}</p>
     <ul class="workspace-list">
       <li v-for="version in versions" :key="version.index_version" class="workspace-row">
         <strong>{{ label(version.embedding_model_id) }} · {{ version.index_version }}</strong>
         <p class="muted">
-          {{ version.index_version === availability.active_index_version ? "使用中" : labels[version.state] }}
-          <template v-if="version.document_count || version.chunk_count"> · {{ version.document_count }} 份资料 · {{ version.chunk_count }} 个片段</template>
+          {{ version.index_version === availability.active_index_version ? bi("使用中", "Active") : labels[version.state] }}
+          <template v-if="version.document_count || version.chunk_count"> · {{ bi(`${version.document_count} 份资料 · ${version.chunk_count} 个片段`, `${version.document_count} doc(s) · ${version.chunk_count} chunk(s)`) }}</template>
         </p>
         <div class="b2-actions">
           <button v-if="version.index_version !== availability.active_index_version
             && ['ready', 'superseded', 'active', 'legacy'].includes(version.state)" class="text-button" type="button" :disabled="busy"
             @click="activate(version)">{{ version.state === "superseded" || version.index_version === "legacy"
-              ? "回滚至此版本" : "启用此版本" }}</button>
+              ? bi("回滚至此版本", "Rollback") : bi("启用此版本", "Activate") }}</button>
           <button v-if="version.index_version !== availability.active_index_version
             && version.index_version !== 'legacy'
             && ['ready', 'superseded'].includes(version.state)" class="text-button" type="button" :disabled="busy"
-            @click="retire(version)">退役此版本</button>
+            @click="retire(version)">{{ bi("退役此版本", "Retire") }}</button>
         </div>
       </li>
     </ul>
 
     <div class="section-heading library-governance-heading">
-      <h2>访问权限（ACL）</h2>
-      <span class="muted">{{ isDefaultBase ? "全组织默认共享" : (aclPolicy === "restricted" ? "受限访问" : "全组织可见") }}</span>
+      <h2>{{ bi("访问权限（ACL）", "Access Control (ACL)") }}</h2>
+      <span class="muted">{{ isDefaultBase ? bi("全组织默认共享", "Org Public Default") : (aclPolicy === "restricted" ? bi("受限访问", "Restricted") : bi("全组织可见", "Org Public")) }}</span>
     </div>
     <p v-if="isDefaultBase" class="muted">
-      默认知识库对同组织内所有角色开放已发布资料；如需部门/项目级隔离，请新建独立知识库并配置受限访问规则。
+      {{ bi("默认知识库对同组织内所有角色开放已发布资料；如需在账号管理中按角色严格受限，请在「账户管理 → 销售角色与数据权限」中切换策略。", "The default KB shares published docs across the org unless switched to Restricted in Accounts & Sales Roles.") }}
     </p>
     <div v-else class="library-acl-box">
       <label class="form-field">
-        <span>可见范围策略</span>
+        <span>{{ bi("可见范围策略", "Access Policy") }}</span>
         <select v-model="aclPolicy" name="kb-access-policy" :disabled="busy">
-          <option value="org_published">全组织可见（资料发布后对本组织成员开放）</option>
-          <option value="restricted">受限访问（仅管理员与授权的账号 / 角色 / OIDC 用户组可见）</option>
+          <option value="org_published">{{ bi("全组织可见（资料发布后对本组织成员开放）", "Organization Public (visible to all org staff)") }}</option>
+          <option value="restricted">{{ bi("受限访问（仅管理员与授权的账号 / 角色 / OIDC 用户组可见）", "Restricted (authorized users / roles / groups only)") }}</option>
         </select>
       </label>
       <div v-if="aclPolicy === 'restricted'" class="library-acl-grants">
         <div class="library-acl-add">
           <label class="form-field">
-            <span>授权主体类型</span>
+            <span>{{ bi("授权主体类型", "Subject Type") }}</span>
             <select v-model="newGrantType" name="grant-subject-type" :disabled="busy">
-              <option value="user">账号（user_id）</option>
-              <option value="role">角色（sales / catalog_viewer）</option>
-              <option value="group">OIDC 用户组（Keycloak group）</option>
+              <option value="user">{{ bi("账号（user_id）", "User ID") }}</option>
+              <option value="role">{{ bi("角色（sales / catalog_viewer）", "Role (sales / catalog_viewer)") }}</option>
+              <option value="group">{{ bi("OIDC 用户组（Keycloak group）", "Sales Role / Group") }}</option>
             </select>
           </label>
           <label class="form-field">
-            <span>主体标识</span>
-            <input v-model="newGrantId" name="grant-subject-id" placeholder="例如 sales-b 或 vip-sales" :disabled="busy"
+            <span>{{ bi("主体标识", "Subject ID") }}</span>
+            <input v-model="newGrantId" name="grant-subject-id" :placeholder="bi('例如 sales-b 或 vip-sales', 'e.g. sales-b or industrial_sales')" :disabled="busy"
               @keydown.enter.prevent="addGrant" />
           </label>
-          <button class="text-button" type="button" :disabled="busy || !newGrantId.trim()" @click="addGrant">+ 添加授权</button>
+          <button class="text-button" type="button" :disabled="busy || !newGrantId.trim()" @click="addGrant">{{ bi("+ 添加授权", "+ Add Grant") }}</button>
         </div>
-        <p v-if="!aclGrants.length" class="muted">尚未添加普通成员授权（仅管理员可访问）。</p>
+        <p v-if="!aclGrants.length" class="muted">{{ bi("尚未添加普通成员授权（仅管理员可访问）。", "No member grants added yet (admins only).") }}</p>
         <ul v-else class="library-grant-tags">
           <li v-for="(grant, idx) in aclGrants" :key="grant.subject_type + ':' + grant.subject_id" class="library-grant-tag">
             <span>{{ subjectTypeLabels[grant.subject_type] }}：{{ grant.subject_id }}</span>
-            <button class="text-button" type="button" :disabled="busy" @click="removeGrant(idx)">移除</button>
+            <button class="text-button" type="button" :disabled="busy" @click="removeGrant(idx)">{{ bi("移除", "Remove") }}</button>
           </li>
         </ul>
       </div>
       <div class="b2-actions">
-        <button class="primary-button" type="button" :disabled="busy" @click="saveAcl">保存权限策略</button>
+        <button class="primary-button" type="button" :disabled="busy" @click="saveAcl">{{ bi("保存权限策略", "Save Policy") }}</button>
       </div>
     </div>
 
     <div class="section-heading library-governance-heading">
-      <h2>检索质量可观测性（近 7 天）</h2>
-      <button class="text-button" type="button" :disabled="busy" @click="run(refreshGovernance)">刷新指标</button>
+      <h2>{{ bi("检索质量可观测性（近 7 天）", "Retrieval Telemetry (Last 7 Days)") }}</h2>
+      <button class="text-button" type="button" :disabled="busy" @click="run(refreshGovernance)">{{ bi("刷新指标", "Refresh Metrics") }}</button>
     </div>
     <div v-if="telemetry" class="library-telemetry-grid">
       <div class="workspace-row library-metric-card">
-        <span class="muted">总检索/选型次数</span>
+        <span class="muted">{{ bi("总检索/选型次数", "Total Queries") }}</span>
         <strong>{{ telemetry.total_queries }}</strong>
       </div>
       <div class="workspace-row library-metric-card">
-        <span class="muted">零命中率（无依据）</span>
-        <strong>{{ (telemetry.zero_hit_rate * 100).toFixed(1) }}%（{{ telemetry.zero_hit_count }} 次）</strong>
+        <span class="muted">{{ bi("零命中率（无依据）", "Zero-Hit Rate") }}</span>
+        <strong>{{ (telemetry.zero_hit_rate * 100).toFixed(1) }}%（{{ bi(`${telemetry.zero_hit_count} 次`, `${telemetry.zero_hit_count}`) }}）</strong>
       </div>
       <div class="workspace-row library-metric-card">
-        <span class="muted">平均 / P95 耗时</span>
+        <span class="muted">{{ bi("平均 / P95 耗时", "Avg / P95 Latency") }}</span>
         <strong>{{ telemetry.avg_latency_ms }} ms / {{ telemetry.p95_latency_ms }} ms</strong>
       </div>
     </div>
     <div v-if="telemetry && telemetry.zero_hit_samples.length" class="library-zero-hits">
-      <p class="muted">近期未命中查询（可用于补齐缺失产品资料）：</p>
+      <p class="muted">{{ bi("近期未命中查询（可用于补齐缺失产品资料）：", "Recent Zero-Hit Queries (Candidates for Missing Docs):") }}</p>
       <ul class="library-chunk-list">
         <li v-for="(sample, idx) in telemetry.zero_hit_samples" :key="idx">
-          <strong>{{ sample.query_preview || "（空查询）" }}</strong>
-          <p class="muted">{{ sample.source === "selection" ? "选型对话" : "检索诊断" }} · {{ sample.strategy }} · {{ sample.latency_ms }} ms</p>
+          <strong>{{ sample.query_preview || bi("（空查询）", "(Empty Query)") }}</strong>
+          <p class="muted">{{ sample.source === "selection" ? bi("选型对话", "Selection") : bi("检索诊断", "Diagnostics") }} · {{ sample.strategy }} · {{ sample.latency_ms }} ms</p>
         </li>
       </ul>
     </div>
