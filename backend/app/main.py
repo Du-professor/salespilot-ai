@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api import (
-    accounts, index_admin, knowledge_bases, library, model_configs, preferences,
+    accounts, api_tokens, index_admin, knowledge_bases, library, model_configs, preferences,
     recommendations, sales_roles, session, skills, training,
 )
 from app.api.errors import install_api_errors
@@ -134,7 +134,7 @@ def create_app(
     app.state.settings = settings
     install_api_errors(app)
     for router in (
-        session.router, accounts.router, sales_roles.router, preferences.router,
+        session.router, api_tokens.router, accounts.router, sales_roles.router, preferences.router,
         skills.skills_router, skills.mcp_router,
         library.router, knowledge_bases.router, index_admin.router,
         recommendations.router, model_configs.router, training.router,

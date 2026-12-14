@@ -1,0 +1,15 @@
+{
+  "meta": {
+    "title": "SalesPilot AI 企业级智能选型与可溯源 RAG",
+    "description": "将 DeepSeek Harness 接入您的 SalesPilot AI 企业资料库，支持多知识库联合选型、附件识图排障、原文切片检索与页码级可溯源推荐报告。",
+    "detail": "提供 4 个开箱即用的工具（salespilot_list_kbs、salespilot_ask、salespilot_retrieve_specs、salespilot_get_report）及 5 项内置售前技能，基于 Personal Access Token（sp_pat_...）与服务端 Casbin 角色及资料密级严格鉴权。"
+  },
+  "config": {
+    "endpointUrl": "SalesPilot AI 工作台根地址（如 https://salespilot.example.com），留空时回退读取环境变量 SALESPILOT_ENDPOINT_URL。",
+    "apiToken": "SalesPilot 个人访问令牌（sp_pat_...），留空时回退读取环境变量 SALESPILOT_API_TOKEN。",
+    "defaultKnowledgeBaseIds": "当调用 salespilot_ask 未指定 knowledgeBaseIds 时使用的默认知识库 ID 列表。",
+    "defaultLocale": "产品选型与技能输出默认语言（zh-CN 或 en-US）。",
+    "timeoutMs": "单次 HTTP 请求超时时间（毫秒，1000-300000）。",
+    "registerBundledSkills": "是否在 DeepSeek Harness 的 ctx.skills 中注册随包附带的 5 项 SalesPilot 售前技能。"
+  }
+}

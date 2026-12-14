@@ -9,7 +9,9 @@
 *Enterprise Multimodal Product Selection, Slash Skills & MCP Plugins, Casbin RBAC & AI Sales Training Workspace*
 
 <p>
-  <a href="https://github.com/Du-professor/salespilot-ai/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.3.0-0969DA?style=flat-square" alt="Release v0.3.0" /></a>
+  <a href="https://github.com/Du-professor/salespilot-ai/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-0969DA?style=flat-square" alt="Release v0.4.0" /></a>
+  <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/dsh--plugin-DeepSeek%20Harness-635BFF?style=flat-square" alt="dsh-plugin" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2DA44E?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
   <img src="https://img.shields.io/badge/FastAPI-0.126-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue 3.5" />
@@ -233,6 +235,22 @@ flowchart LR
   git push origin main
   ```
 
+### DeepSeek Harness 插件接入（`dsh-plugin`）
+
+仓库内置标准 DeepSeek Harness 插件子包 [`packages/dsh-plugin-salespilot`](packages/dsh-plugin-salespilot/README.zh.md)，可将 SalesPilot AI 的跨知识库智能选型、附件识图排障与原文片段检索直接挂载到您的 DeepSeek Harness 智能体或 CLI：
+
+- **4 个 DSH 工具**：`salespilot_list_kbs`、`salespilot_ask`、`salespilot_retrieve_specs`、`salespilot_get_report`
+- **5 项随包技能**：`salespilot-bom`、`salespilot-compare`、`salespilot-compliance`、`salespilot-objection`、`salespilot-rfq-parse`
+- **无状态个人访问令牌（`sp_pat_...`）**：在工作台右上角「设置 → API 访问令牌」签发，严格继承当前账号的 Casbin 销售角色与资料密级上限
+
+快速安装预构建包：
+
+```bash
+dsh plugin add https://github.com/Du-professor/salespilot-ai/releases/download/v0.4.0/dsh-plugin-salespilot-0.4.0.tgz
+```
+
+完整配置说明、多方案安装与示例请阅读 [插件中文文档](packages/dsh-plugin-salespilot/README.zh.md)。
+
 ### 开发约定
 
 AI 助手或开发者修改代码、验证构建与 Sites 产物时，请遵循 [agent.md](agent.md)。
@@ -394,6 +412,26 @@ Complete container manifests are provided with zero local Python or Node toolcha
 - **Chat Attachment Isolation & Reference-Counted GC**: Chat attachments reside solely in `rag_chat_attachments`, never mixed into `library_document_versions` or vector indexes; object GC deletes blobs only when zero references remain.
 - **Ephemeral Speech Transcription & Auth Hardening**: `/api/v1/recommendations/transcribe` processes audio strictly in memory; separate Sales/Admin login portals enforce sliding-window rate limits and CAPTCHA lockouts.
 
+### DeepSeek Harness Plugin (`dsh-plugin`)
+
+This repository ships an official DeepSeek Harness bundle at [`packages/dsh-plugin-salespilot`](packages/dsh-plugin-salespilot/README.md) so any DSH agent or CLI can tap directly into your SalesPilot AI enterprise knowledge bases:
+
+- **4 DSH Tools**: `salespilot_list_kbs`, `salespilot_ask`, `salespilot_retrieve_specs`, `salespilot_get_report`
+- **5 Bundled Pre-Sales Skills**: `salespilot-bom`, `salespilot-compare`, `salespilot-compliance`, `salespilot-objection`, `salespilot-rfq-parse`
+- **Stateless Personal Access Tokens (`sp_pat_...`)**: Self-service issuance inside **Settings → API Access Tokens** with full Casbin RBAC & document security clearance enforcement
+
+Quick install via Release tarball:
+
+```bash
+dsh plugin add https://github.com/Du-professor/salespilot-ai/releases/download/v0.4.0/dsh-plugin-salespilot-0.4.0.tgz
+```
+
+See [packages/dsh-plugin-salespilot/README.md](packages/dsh-plugin-salespilot/README.md) for `cordis.patch.yml` configuration, source builds, and usage examples.
+
 ### Development Rules
 
 For coding boundaries, Sites packaging constraints, and verification commands, refer to [agent.md](agent.md).
+
+### License
+
+[MIT License](LICENSE) © 2026 Feng Chen (`Du-professor`).

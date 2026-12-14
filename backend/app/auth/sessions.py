@@ -4,6 +4,8 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from app.auth.kb_guard import ACCESS_LEVEL_RANK, normalize_access_level, sync_org_casbin_rules
 from app.infrastructure.sqlite import DEMO_ORG, Database, record_audit
@@ -14,6 +16,8 @@ ITERATIONS = 600_000
 DUMMY_HASH = f"{'0' * 32}:{'0' * 64}"
 VALID_ROLES = frozenset({"admin", "sales", "catalog_viewer"})
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
+API_TOKEN_PREFIX = "sp_pat_"
+MAX_ACTIVE_API_TOKENS_PER_USER = 20
 
 
 class PortalAccessDeniedError(Exception):
@@ -43,6 +47,14 @@ class AccountDisabledError(Exception):
 
 class AccountSelfModificationError(Exception):
     """管理员尝试停用/删除/降权自身当前账号异常。"""
+
+
+class ApiTokenNotFoundError(Exception):
+    """目标 API 访问令牌不存在异常。"""
+
+
+class ApiTokenLimitExceededError(Exception):
+    """当前账号有效 API 访问令牌数量已达上限异常。"""
 
 
 @dataclass(frozen=True)
@@ -550,6 +562,10 @@ def reset_org_account_password(
             (actor.org_id, normalized_id),
         ).rowcount
         connection.execute(
+            "UPDATE api_tokens SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+            (datetime.now(UTC).isoformat(), actor.org_id, normalized_id),
+        )
+        connection.execute(
             "DELETE FROM login_attempts WHERE scope = 'account' AND subject_key IN (?, ?)",
             (row["user_id"].lower(), row["username"].lower()),
         )
@@ -614,6 +630,10 @@ def update_org_account(
                 "DELETE FROM sessions WHERE org_id = ? AND user_id = ?",
                 (actor.org_id, normalized_id),
             ).rowcount or 0
+            connection.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+                (datetime.now(UTC).isoformat(), actor.org_id, normalized_id),
+            )
         sync_org_casbin_rules(connection, actor.org_id)
         updated = connection.execute(
             "SELECT org_id, user_id, username, role, password_hash, disabled FROM accounts WHERE org_id = ? AND user_id = ?",
@@ -666,6 +686,10 @@ def delete_org_account(
             raise AccountSelfModificationError("不能删除当前正在使用的管理员账号。")
         connection.execute(
             "DELETE FROM sessions WHERE org_id = ? AND user_id = ?",
+            (actor.org_id, normalized_id),
+        )
+        connection.execute(
+            "DELETE FROM api_tokens WHERE org_id = ? AND user_id = ?",
             (actor.org_id, normalized_id),
         )
         connection.execute(
@@ -730,3 +754,172 @@ def delete_org_account(
             versions_json=json.dumps({"username": row["username"], "role": row["role"]}),
         )
     return {"user_id": row["user_id"], "username": row["username"]}
+
+
+def _api_token_active(row, now_dt: datetime) -> bool:
+    if row["revoked_at"]:
+        return False
+    expires_at = row["expires_at"]
+    if not expires_at:
+        return True
+    try:
+        return datetime.fromisoformat(expires_at) > now_dt
+    except ValueError:
+        return False
+
+
+def create_api_token(
+    database: Database,
+    *,
+    actor: Principal,
+    name: str,
+    expires_in_days: int | None,
+    request_id: str,
+) -> dict[str, object]:
+    """为当前账号签发一枚个人访问令牌（仅本次返回明文，落库仅存 SHA-256 哈希）。"""
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 64:
+        raise ValueError("令牌名称长度须在 1 到 64 个字符之间。")
+    now_dt = datetime.now(UTC)
+    created_at = now_dt.isoformat()
+    expires_at = (now_dt + timedelta(days=expires_in_days)).isoformat() if expires_in_days is not None else None
+    token_id = f"pat-{uuid4().hex[:16]}"
+    raw_token = f"{API_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    token_prefix = raw_token[:15]
+    token_digest = _token_hash(raw_token)
+
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            "SELECT expires_at, revoked_at FROM api_tokens WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+            (actor.org_id, actor.user_id),
+        ).fetchall()
+        active_count = sum(1 for row in existing if _api_token_active(row, now_dt))
+        if active_count >= MAX_ACTIVE_API_TOKENS_PER_USER:
+            raise ApiTokenLimitExceededError(
+                f"每位用户最多保留 {MAX_ACTIVE_API_TOKENS_PER_USER} 个有效 API 访问令牌，请先吊销旧令牌。"
+            )
+        connection.execute(
+            """INSERT INTO api_tokens
+            (org_id, token_id, user_id, name, token_prefix, token_hash, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (actor.org_id, token_id, actor.user_id, clean_name, token_prefix, token_digest, created_at, expires_at),
+        )
+        record_audit(
+            connection,
+            org_id=actor.org_id,
+            user_id=actor.user_id,
+            action="api_token_created",
+            object_id=token_id,
+            request_id=request_id,
+            versions_json=json.dumps({"name": clean_name, "expires_at": expires_at}),
+        )
+    return {
+        "token_id": token_id,
+        "name": clean_name,
+        "token_prefix": token_prefix,
+        "created_at": created_at,
+        "expires_at": expires_at,
+        "last_used_at": None,
+        "revoked_at": None,
+        "active": True,
+        "token": raw_token,
+    }
+
+
+def list_api_tokens(database: Database, *, actor: Principal) -> list[dict[str, object]]:
+    """查询当前账号的 API 访问令牌列表（绝不返回明文或哈希）。"""
+    now_dt = datetime.now(UTC)
+    with database.connect() as connection:
+        rows = connection.execute(
+            """SELECT token_id, name, token_prefix, created_at, expires_at, last_used_at, revoked_at
+            FROM api_tokens
+            WHERE org_id = ? AND user_id = ?
+            ORDER BY created_at DESC""",
+            (actor.org_id, actor.user_id),
+        ).fetchall()
+    return [
+        {
+            "token_id": row["token_id"],
+            "name": row["name"],
+            "token_prefix": row["token_prefix"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "last_used_at": row["last_used_at"],
+            "revoked_at": row["revoked_at"],
+            "active": _api_token_active(row, now_dt),
+        }
+        for row in rows
+    ]
+
+
+def revoke_api_token(
+    database: Database,
+    *,
+    actor: Principal,
+    token_id: str,
+    request_id: str,
+) -> None:
+    """吊销当前账号名下的指定 API 访问令牌。"""
+    clean_id = token_id.strip()
+    if not clean_id:
+        raise ApiTokenNotFoundError(token_id)
+    now_iso = datetime.now(UTC).isoformat()
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT token_id, revoked_at FROM api_tokens WHERE org_id = ? AND user_id = ? AND token_id = ?",
+            (actor.org_id, actor.user_id, clean_id),
+        ).fetchone()
+        if row is None:
+            raise ApiTokenNotFoundError(clean_id)
+        if row["revoked_at"] is None:
+            connection.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND token_id = ?",
+                (now_iso, actor.org_id, actor.user_id, clean_id),
+            )
+            record_audit(
+                connection,
+                org_id=actor.org_id,
+                user_id=actor.user_id,
+                action="api_token_revoked",
+                object_id=clean_id,
+                request_id=request_id,
+            )
+
+
+def authenticate_api_token(database: Database, raw_token: str) -> Principal | None:
+    """校验 Bearer PAT（sp_pat_...），返回包含业务角色与密级的 Principal。"""
+    if not raw_token or not raw_token.startswith(API_TOKEN_PREFIX):
+        return None
+    token_digest = _token_hash(raw_token)
+    now_dt = datetime.now(UTC)
+    now_iso = now_dt.isoformat()
+    with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """SELECT t.org_id, t.token_id, t.user_id, t.expires_at, t.revoked_at,
+                      a.username, a.role, COALESCE(a.disabled, 0) AS disabled
+            FROM api_tokens AS t
+            JOIN accounts AS a ON a.org_id = t.org_id AND a.user_id = t.user_id
+            WHERE t.token_hash = ?""",
+            (token_digest,),
+        ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return None
+        if not _api_token_active(row, now_dt):
+            return None
+        if int(row["disabled"] or 0) != 0:
+            raise AccountDisabledError("该账号已被停用，请联系系统管理员。")
+        connection.execute(
+            "UPDATE api_tokens SET last_used_at = ? WHERE org_id = ? AND token_id = ?",
+            (now_iso, row["org_id"], row["token_id"]),
+        )
+        principal = Principal(
+            org_id=row["org_id"],
+            user_id=row["user_id"],
+            username=row["username"],
+            role=row["role"],
+            auth_source="api_token",
+        )
+        return enrich_principal_with_sales_roles(connection, principal)

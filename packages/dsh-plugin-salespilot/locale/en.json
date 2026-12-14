@@ -1,0 +1,15 @@
+{
+  "meta": {
+    "title": "SalesPilot AI Enterprise Selection & Grounded RAG",
+    "description": "Connect DeepSeek Harness to your SalesPilot AI enterprise knowledge bases for multi-KB product selection, fault diagnosis with image/file attachments, and page-cited RAG evidence.",
+    "detail": "Exposes 4 grounded selection tools (salespilot_list_kbs, salespilot_ask, salespilot_retrieve_specs, salespilot_get_report) and 5 bundled pre-sales skills (salespilot-bom, salespilot-compare, salespilot-compliance, salespilot-objection, salespilot-rfq-parse) protected by SalesPilot Personal Access Tokens and Casbin RBAC document clearance."
+  },
+  "config": {
+    "endpointUrl": "Base URL of your SalesPilot AI workspace (for example https://salespilot.example.com). Falls back to SALESPILOT_ENDPOINT_URL when blank.",
+    "apiToken": "SalesPilot Personal Access Token (sp_pat_...). Falls back to SALESPILOT_API_TOKEN when blank.",
+    "defaultKnowledgeBaseIds": "Default knowledge base IDs used when salespilot_ask is called without explicit knowledgeBaseIds.",
+    "defaultLocale": "Default response locale for SalesPilot selection and skill prompts.",
+    "timeoutMs": "HTTP request timeout in milliseconds (1000-300000).",
+    "registerBundledSkills": "Register the 5 bundled SalesPilot pre-sales workflow skills on ctx.skills."
+  }
+}

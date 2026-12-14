@@ -433,6 +433,22 @@ CREATE TABLE IF NOT EXISTS casbin_rules (
 );
 CREATE INDEX IF NOT EXISTS idx_casbin_rules_org
     ON casbin_rules (org_id, ptype);
+CREATE TABLE IF NOT EXISTS api_tokens (
+    org_id TEXT NOT NULL,
+    token_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_prefix TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    last_used_at TEXT,
+    revoked_at TEXT,
+    PRIMARY KEY (org_id, token_id),
+    FOREIGN KEY (org_id, user_id) REFERENCES accounts (org_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_user
+    ON api_tokens (org_id, user_id, created_at DESC);
 """
 
 

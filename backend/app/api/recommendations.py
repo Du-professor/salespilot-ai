@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from app.api.errors import ApiProblem
 from app.api.knowledge_bases import DEFAULT_BASE_ID, DEFAULT_BASE_NAME, accessible_base_ids, index_scope, require_base
+from app.api.library import RetrievalQuery, _diagnostics_engine, _index_api_error
 from app.api.session import check_origin, require_permission, require_principal
 from app.auth.kb_guard import authorized_published_documents
 from app.auth.sessions import Principal
@@ -21,7 +22,7 @@ from app.contracts.common import Identifier
 from app.contracts.rag_workspace import (
     ChatAttachmentSummary, ConversationHistory, ConversationList, ConversationSummary, ConversationTurn,
     ConversationUpdate, HistoryEntry, InvokedSkillSummary, KnowledgeBaseScope, LocatedCitation, ManualAttachment, PreviousTurn,
-    RagContext, RagDocumentError, RagIndexConflict, RagModelInvalid, RagModelUnavailable, RagRecommendation,
+    RagContext, RagDocumentError, RagIndexConflict, RagIndexManager, RagModelInvalid, RagModelUnavailable, RagRecommendation,
     RagUnavailable, RecommendationInput, RecommendationTurn, SkillExecutionContext, SkillToolObservation,
     SpeechTranscription,
 )
@@ -31,6 +32,7 @@ from app.infrastructure.chat_attachments import (
     stream_chat_attachment, transcribe_audio_upload,
 )
 from app.infrastructure.library import download_response
+from app.infrastructure.library_inspection import RetrievalTest, inspect_retrieval
 from app.infrastructure.sqlite import record_audit
 from app.infrastructure.telemetry import record_retrieval_event
 from app.infrastructure.uploads import stream_multipart_upload
@@ -516,6 +518,79 @@ def recommend(body: RecommendationInput, request: Request, actor: Actor):
         record_audit(connection, org_id=actor.org_id, user_id=actor.user_id, action="recommendation_generated",
                      request_id=request.state.request_id, object_id=turn.turn_id, versions_json=audit_versions)
     return turn
+
+
+@router.post("/retrieve", response_model=RetrievalTest, dependencies=[Depends(check_origin)])
+def retrieve_authorized_chunks(body: RetrievalQuery, request: Request, actor: Actor):
+    """按当前账号的 Casbin 角色、文件夹权限与文档密级检索已发布产品手册原文切片。"""
+    require_permission(actor, "catalog:read")
+    database = request.app.state.database
+    with database.connect() as connection:
+        require_base(connection, actor, body.knowledge_base_id)
+        scope = index_scope(connection, actor.org_id, body.knowledge_base_id)
+        if body.knowledge_base_id != DEFAULT_BASE_ID and not scope["active_index_version"]:
+            raise ApiProblem(503, "knowledge_base_index_pending", "此知识库的索引尚未接入。")
+        documents = authorized_published_documents(
+            connection, actor, allowed_bases={body.knowledge_base_id},
+        )
+    engine = _diagnostics_engine(request)
+    target_index_version = body.index_version or scope["active_index_version"]
+    target_model_id = scope["embedding_model_id"]
+    if body.index_version and isinstance(engine, RagIndexManager):
+        try:
+            descriptor = engine.index_descriptor(actor.org_id, scope["knowledge_base_id"], body.index_version)
+            target_model_id = descriptor.embedding_model_id
+        except (RagModelUnavailable, RagModelInvalid, RagIndexConflict, RagUnavailable) as exc:
+            raise _index_api_error(exc) from None
+    t0 = time.perf_counter()
+    try:
+        result, used = inspect_retrieval(
+            engine,
+            RagContext(
+                org_id=actor.org_id,
+                user_id=actor.user_id,
+                text=body.text,
+                previous_turns=(),
+                documents=documents,
+                knowledge_base_id=scope["knowledge_base_id"],
+                index_version=target_index_version,
+                embedding_model_id=target_model_id,
+            ),
+            mode=body.mode,
+            strategy=body.strategy,
+            top_k=body.top_k,
+        )
+    except RagModelUnavailable as exc:
+        raise ApiProblem(503, exc.code, str(exc)) from None
+    except (RagIndexConflict, RagModelInvalid) as exc:
+        raise ApiProblem(409, getattr(exc, "code", "index_task_conflict"), str(exc)) from None
+    except RagUnavailable:
+        raise ApiProblem(503, "rag_unavailable", "向量检索暂不可用，请稍后重试。") from None
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    with database.connect() as connection:
+        current = index_scope(connection, actor.org_id, body.knowledge_base_id)
+        visible = {
+            (doc.document_id, doc.version)
+            for doc in authorized_published_documents(
+                connection, actor, allowed_bases={body.knowledge_base_id},
+            )
+        }
+    if (body.index_version is None and current["active_index_version"] != scope["active_index_version"]) or not used <= visible:
+        raise ApiProblem(409, "library_sources_changed", "查询期间资料状态有变更，请重新测试。")
+    record_retrieval_event(
+        database,
+        org_id=actor.org_id,
+        knowledge_base_id=body.knowledge_base_id,
+        user_id=actor.user_id,
+        source="selection",
+        strategy=body.strategy or "hybrid",
+        status=result.status,
+        hit_count=len(result.hits),
+        top_score=result.hits[0].score if result.hits else None,
+        latency_ms=latency_ms,
+        query_text=body.text,
+    )
+    return result
 
 
 @router.get("/conversations", response_model=ConversationList)

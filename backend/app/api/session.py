@@ -16,7 +16,8 @@ from app.auth.login_guard import (
 )
 from app.auth.oidc import OidcTokenError
 from app.auth.sessions import (
-    AccountDisabledError, COOKIE_NAME, COOKIE_PATH, USERNAME_PATTERN, PortalAccessDeniedError, Principal,
+    API_TOKEN_PREFIX, AccountDisabledError, COOKIE_NAME, COOKIE_PATH, USERNAME_PATTERN,
+    PortalAccessDeniedError, Principal, authenticate_api_token,
     enrich_principal_with_sales_roles, find_principal, sign_in, sign_out, upsert_oidc_account,
 )
 from app.contracts.common import ContractModel
@@ -97,6 +98,12 @@ def _session_user(actor: Principal) -> SessionUser:
 
 
 def check_origin(request: Request) -> None:
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+        if raw_token.startswith(API_TOKEN_PREFIX):
+            # Bearer PAT 请求不依赖浏览器 Cookie，天然免疫 CSRF；放行客户端或脚本调用
+            return
     origin = request.headers.get("origin")
     if origin is not None and origin not in request.app.state.settings.web_origins:
         raise ApiProblem(403, "origin_not_allowed", "请求来源无法访问此工作区。")
@@ -105,10 +112,18 @@ def check_origin(request: Request) -> None:
 def require_principal(request: Request) -> Principal:
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+        if raw_token.startswith(API_TOKEN_PREFIX):
+            try:
+                actor = authenticate_api_token(request.app.state.database, raw_token)
+            except AccountDisabledError as exc:
+                raise ApiProblem(403, "account_disabled", str(exc)) from None
+            if actor is None:
+                raise ApiProblem(401, "invalid_api_token", "API 访问令牌无效、已吊销或已过期。")
+            return actor
         verifier = getattr(request.app.state, "oidc_verifier", None)
         if verifier is None:
             raise ApiProblem(401, "oidc_not_configured", "当前服务端未启用 OIDC 令牌认证。")
-        raw_token = auth_header[7:].strip()
         try:
             actor = verifier.verify(raw_token)
         except OidcTokenError:
