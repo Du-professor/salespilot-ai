@@ -10,6 +10,7 @@
 
 <p>
   <a href="https://github.com/Du-professor/salespilot-ai/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-0969DA?style=flat-square" alt="Release v0.4.0" /></a>
+  <a href="https://github.com/Du-professor/salespilot-ai/actions/workflows/ci.yml"><img src="https://github.com/Du-professor/salespilot-ai/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/dsh--plugin-DeepSeek%20Harness-635BFF?style=flat-square" alt="dsh-plugin" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2DA44E?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
