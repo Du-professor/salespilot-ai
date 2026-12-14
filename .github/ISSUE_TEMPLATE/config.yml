@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions (Q&A & Ideas)
+    url: https://github.com/Du-professor/salespilot-ai/discussions
+    about: Ask deployment or architecture questions and share feature ideas in Discussions.

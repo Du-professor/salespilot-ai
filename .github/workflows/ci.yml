@@ -9,7 +9,33 @@ permissions:
   contents: read
 
 jobs:
+  version-alignment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify version alignment across package.json, pyproject.toml, and README.md
+        run: |
+          python3 - <<'PY'
+          import json
+          import tomllib
+          from pathlib import Path
+
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          lock_data = json.loads(Path("package-lock.json").read_text(encoding="utf-8"))
+          lock_ver = lock_data["version"]
+          lock_root_ver = lock_data["packages"][""]["version"]
+          py_ver = tomllib.loads(Path("backend/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          readme = Path("README.md").read_text(encoding="utf-8")
+
+          assert pkg_ver == lock_ver == lock_root_ver == py_ver, (
+              f"Version mismatch: package.json={pkg_ver}, lock={lock_ver}/{lock_root_ver}, pyproject={py_ver}"
+          )
+          assert f"release-v{pkg_ver}" in readme, f"README.md missing release-v{pkg_ver} badge"
+          print(f"Verified aligned version: {pkg_ver}")
+          PY
+
   frontend-sites:
+    needs: version-alignment
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,6 +53,7 @@ jobs:
           test -f dist/.openai/hosting.json
 
   backend-pytest:
+    needs: version-alignment
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

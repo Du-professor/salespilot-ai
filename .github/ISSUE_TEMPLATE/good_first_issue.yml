@@ -1,0 +1,23 @@
+name: Good First Issue / Contributor Task
+description: Propose or pick up a scoped starter contribution for SalesPilot AI
+title: "feat(scope): concise task summary"
+labels: ["good first issue", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for contributing to **SalesPilot AI**! Please keep tasks focused and include local verification steps.
+  - type: textarea
+    id: background
+    attributes:
+      label: Background / 任务背景
+      description: Why is this task helpful and what module does it touch?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Acceptance Criteria / 范围与验收标准
+      description: Clear bullet list of expected changes and verification commands (`npm run build`, `npm run test:sites`, `pytest backend/tests -q`).
+    validations:
+      required: true
