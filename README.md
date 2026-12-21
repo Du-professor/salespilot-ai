@@ -185,6 +185,8 @@ flowchart LR
 
    访问销售端 `http://127.0.0.1:4173/` 或管理端 `http://127.0.0.1:4173/#admin-login`，登录后即可在「模型 API 配置」「技能与 MCP 管理」「账户管理」完成模型接入、技能插件与销售角色权限配置。
 
+[接入 Streamable HTTP MCP 服务并在选型对话中调用库存工具](docs/mcp-quickstart.md)
+
 #### 关键环境变量说明
 
 | 变量 | 说明 |
@@ -385,6 +387,8 @@ Complete container manifests are provided with zero local Python or Node toolcha
      ```
 
 3. Verify `docker compose ps` shows all containers as `healthy`, then visit `http://127.0.0.1:4173/` (or `/#admin-login` for workspace admins) to configure model APIs, skills/MCP plugins, and sales roles.
+
+[Connect a Streamable HTTP MCP server and call an inventory tool in Product Selection](docs/mcp-quickstart.md)
 
 #### Key Environment Variables
 
